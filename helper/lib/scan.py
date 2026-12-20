@@ -4,6 +4,7 @@ import json
 import stat as _s
 import os
 
+from files import open_plain
 from sanitize import clean
 
 # Where each agent keeps config it loads on its own: a table of (relative path, what it is),
@@ -27,7 +28,7 @@ def _read(path, cap=65536):
     if st.st_size > cap:
         return None, "too big"
     try:
-        with open(path, "rb") as f:
+        with open_plain(path, follow=False) as f:
             return f.read(cap).decode("utf-8", "replace"), None
     except OSError:
         return None, "unreadable"
@@ -111,7 +112,8 @@ def _present(p):
         return False
     if _s.S_ISDIR(st.st_mode):
         try:
-            return bool(os.listdir(p))
+            with os.scandir(p) as it:
+                return any(True for _ in it)
         except OSError:
             return False
     return _s.S_ISREG(st.st_mode)

@@ -227,6 +227,7 @@ class Opening(unittest.TestCase):
         open(op, "w").write(f'#!/bin/sh\necho "$@" >> {log}\n')
         os.chmod(op, 0o700)
         os.environ["AGENTCORNER_OPENER"] = op
+        os.environ["AGENTCORNER_HOME"] = home = os.path.join(self.d, "home")
         try:
             self.assertEqual(openfile.launch(self.mk("x.sh", b"touch /x\n"), self.f), "show")
             self.assertEqual(openfile.launch(self.mk("ok.txt"), self.f), "open")
@@ -236,10 +237,12 @@ class Opening(unittest.TestCase):
                     break
                 time.sleep(0.1)
         finally:
-            del os.environ["AGENTCORNER_OPENER"]
+            del os.environ["AGENTCORNER_OPENER"], os.environ["AGENTCORNER_HOME"]
         lines = open(log).read().split("\n")
         # two separate programs wrote these, so either can come first
-        self.assertCountEqual(lines[:2], [os.path.realpath(self.f), os.path.realpath(os.path.join(self.f, "ok.txt"))])
+        copy = next(x for x in lines if x.endswith("/ok.txt"))
+        self.assertTrue(copy.startswith(home), "the opener gets a private copy, not the agent's own file")
+        self.assertIn(os.path.realpath(self.f) + "/", lines[:2])
         self.assertNotIn("x.sh", open(log).read())
 
     def test_attach_refusals_and_plain_names(self):

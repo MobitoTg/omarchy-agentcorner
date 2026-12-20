@@ -64,13 +64,10 @@ def chunk_line(b):
     return (json.dumps({"type": "chunk", "d": base64.b64encode(b).decode()}) + "\n").encode()
 
 
-def sha_of(fd, size=None):
-    """Checksum and length of an open file, read from the start."""
+def sha_of(fd):
+    """Checksum and length of an open file, read from the start. ValueError if it grows past the limit."""
     h, n = hashlib.sha256(), 0
-    while True:
-        b = os.pread(fd, 1 << 20, n)
-        if not b:
-            break
+    for b in openfile.blocks(fd):
         h.update(b)
         n += len(b)
     return h.hexdigest(), n
@@ -79,7 +76,7 @@ def sha_of(fd, size=None):
 # ---- this side receives: the computer the agent runs on ----------------------------------
 class Up:
     def __init__(self, uid, name, size, sha, part, fd):
-        self.seen = time.monotonic()
+        self.seen = self.start = time.monotonic()
         self.uid, self.name, self.size, self.sha, self.part, self.fd = uid, name, size, sha, part, fd
         self.got, self.h = 0, hashlib.sha256()
 
@@ -130,10 +127,10 @@ class Inbox:
             self._save()
 
     def reap(self):
-        """Drop uploads that have gone quiet: a cut or sleeping sender must not hold a slot."""
-        idle = env_num("AGENTCORNER_UPLOAD_IDLE", UPLOAD_IDLE)
+        """Drop uploads that have gone quiet or trickle on for ever: neither may hold a slot."""
+        idle, total = env_num("AGENTCORNER_UPLOAD_IDLE", UPLOAD_IDLE), env_num("AGENTCORNER_COPY_TOTAL", COPY_TOTAL)
         for w, u in list(self.active.items()):
-            if time.monotonic() - u.seen > idle:
+            if time.monotonic() - u.seen > idle or time.monotonic() - u.start > total:
                 self.drop(w)
                 self.svc.quiet.discard(w)
                 try:
@@ -280,12 +277,16 @@ async def serve_file(svc, w, m):
         return err("no_file", "That file is not available")
     svc.quiet.add(w)
     try:
-        sha, size = await asyncio.to_thread(sha_of, fd)
+        try:
+            sha, size = await asyncio.to_thread(sha_of, fd)
+        except ValueError:
+            return err("file_changed", "The file changed while it was being copied")
+        end = time.monotonic() + env_num("AGENTCORNER_COPY_TOTAL", COPY_TOTAL)
         w.write((json.dumps({"type": "file", "name": openfile.safe_name(real), "size": size, "sha256": sha}) + "\n").encode())
         sent = 0
         while sent < size:
             b = os.pread(fd, min(CHUNK, size - sent), sent)
-            if not b:
+            if not b or time.monotonic() > end:
                 return err("file_changed", "The file changed while it was being copied")
             w.write(chunk_line(b))
             await asyncio.wait_for(w.drain(), LINE_WAIT)      # a sleeping reader must not hold this open
@@ -364,8 +365,9 @@ async def upload(argv, uid, name, size, sha, path):
     result, code = "net", ""
     fd = None
     try:
+        end = time.monotonic() + env_num("AGENTCORNER_COPY_TOTAL", COPY_TOTAL)
         p.stdin.write((json.dumps({"type": "upload", "uid": uid, "name": name, "size": size, "sha256": sha}) + "\n").encode())
-        await p.stdin.drain()
+        await asyncio.wait_for(p.stdin.drain(), LINE_WAIT)
         result, code = _answer(await _line(p))
         if result == "ready":
             try:
@@ -377,11 +379,13 @@ async def upload(argv, uid, name, size, sha, path):
                 b = os.pread(fd, min(CHUNK, size - sent), sent)
                 if not b:
                     return "refused", "held_gone", 0, ""
+                if time.monotonic() > end:
+                    return "net", "", 0, ""
                 p.stdin.write(chunk_line(b))
-                await p.stdin.drain()
+                await asyncio.wait_for(p.stdin.drain(), LINE_WAIT)      # a stalled link must not hold this open
                 sent += len(b)
             p.stdin.write(b'{"type":"end"}\n')
-            await p.stdin.drain()
+            await asyncio.wait_for(p.stdin.drain(), LINE_WAIT)
             result, code = _answer(await _line(p))
             if result == "ready":
                 result = "old"

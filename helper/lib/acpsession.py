@@ -14,6 +14,7 @@ from acp import Acp, AcpError, AcpTimeout
 import chatscope
 from askdetail import cut, detail_of
 from prompt import prompt_text
+import recent
 from sanitize import clean
 from texts import t
 
@@ -57,6 +58,8 @@ def describe(kind, title, raw):
     t = cut(title or kind or "a tool", 60)
     return t, t
 
+TEXT_MAX = 256 << 10            # a longer answer is shown as more than one message
+
 
 class Session:
     label = "The agent"            # how messages name the agent
@@ -71,8 +74,8 @@ class Session:
         self.seq = 0
         self.text = ""
         self.asks = {}                 # ask id -> {"fut", "options", "tid"}
-        self.known = {}
-        self.denied = set()
+        self.known = recent.Steps()
+        self.denied = recent.Ids()
         self.chat_ok = set()           # what the user allowed for this chat (chatscope); memory only, gone with the driver
         self.reads = 0
         self.closing = False
@@ -199,12 +202,14 @@ class Session:
             c = u.get("content") or {}
             if c.get("type") == "text" and isinstance(c.get("text"), str):
                 self.text += c["text"]
+                if len(self.text) > TEXT_MAX:
+                    self.flush()
                 out(type="delta", id=f"d{self.turns}", text=c["text"])
         elif k in ("tool_call", "tool_call_update"):
             self.on_tool(k, u)
 
     def on_tool(self, k, u):
-        tid = str(u.get("toolCallId") or "")
+        tid = recent.step_id(u.get("toolCallId"))
         if not tid or tid in self.denied:
             return
         kind = u.get("kind") or (self.known.get(tid) or {}).get("kind")
@@ -238,7 +243,7 @@ class Session:
         if method != "session/request_permission":
             raise AcpError("not supported")
         tc = p.get("toolCall") or {}
-        tid = str(tc.get("toolCallId") or f"t{self.seq}")
+        tid = recent.step_id(tc.get("toolCallId") or f"t{self.seq}")
         aid = f"{tid}-{time.monotonic_ns()}"
         self.seq += 1
         kind = tc.get("kind")

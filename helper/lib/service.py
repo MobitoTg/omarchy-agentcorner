@@ -6,6 +6,7 @@ import re
 import shutil
 import socket
 import struct
+import tempfile
 import time
 import uuid
 
@@ -16,6 +17,7 @@ import files
 import held as heldmod
 import chatscope
 import openfile
+import outpipe
 import remote as remotelink
 import scan as scanner
 import setup
@@ -32,6 +34,8 @@ REASONS = ("model_stopped", "model_loading", "model_none", "sign_in", "changed",
 TAIL = 200
 MAX_ENTRIES = 2000        # kept in memory; older ones stay in the thread file
 MAX_THREAD_FILE = 16 << 20
+MAX_ASKS = 20             # waiting at once; a further one is refused, never approved
+MAX_OLD = 256 << 20       # older conversations together; the oldest go first
 CHANGED = ("{name} no longer matches what you accepted: its start command or program location changed, "
            "or, for a private script, its contents. If you changed it, detach and attach again.")
 
@@ -53,6 +57,7 @@ PEER_SEES = ("state", "background", "accepted", "failed", "step", "delta", "mess
 MAX_SENDS = 4              # going at once
 MAX_SENDS_WAITING = 20     # accepted at once; the rest of them wait their turn
 SEND_TIMEOUT = 300
+STALL_WAIT = 60            # a panel or peer that reads nothing for this long is dropped; it can connect again
 
 
 def _size(p):
@@ -60,6 +65,15 @@ def _size(p):
         return os.path.getsize(p)
     except (OSError, TypeError, ValueError):
         return 0
+
+
+async def _last_words(proc, cap=4096):
+    """Wait for a command to end and give the end of what it said, however much that was."""
+    tail = b""
+    while b := await proc.stderr.read(65536):
+        tail = (tail + b)[-cap:]
+    await proc.wait()
+    return tail
 
 
 class Service:
@@ -121,11 +135,7 @@ class Service:
 
     def _load_thread(self):
         by_key, turn_open = {}, False
-        try:
-            with open(self._thread_path(), errors="replace") as f:
-                lines = f.read().splitlines()
-        except OSError:
-            lines = []
+        lines = files.tail_lines(self._thread_path())
         for l in lines:
             try:
                 r = json.loads(l)
@@ -217,11 +227,19 @@ class Service:
                         continue            # a joined agent is never passed on to a third computer
                     if pdata is None:
                         pdata = (json.dumps(self.for_peer(obj)) + "\n").encode()
-                    w.write(pdata)
+                    self._push(w, pdata)
                     continue
-                w.write(data)
+                self._push(w, data)
             except OSError:
                 self.clients.discard(w)
+
+    def _push(self, w, data):
+        """Write to one panel or peer. One that has stopped reading is dropped, not buffered for without end;
+        when it connects again it gets a fresh snapshot."""
+        if not outpipe.put(w, data, int(transfer.env_num("AGENTCORNER_CLIENT_CAP", outpipe.CAP))):
+            log("client_stalled")
+            self.clients.discard(w)
+            w.transport.abort()
 
     def for_peer(self, obj):
         """What another computer may see: no folders, file paths, setup details or notes' detail."""
@@ -250,7 +268,7 @@ class Service:
         es = [e for e in self.entries if after is None or e["n"] > after]
         return {"type": "snapshot", "thread": self.thread_id, "agent": self._agent_public(), "state": self.state,
                 "reason": self.reason, "detail": self.detail,
-                "background": self.background, "entries": es[-TAIL:], "ask": list(self.asks.values()), "unread": self.unread(),
+                "background": self.background, "entries": outpipe.newest(es[-TAIL:]), "ask": list(self.asks.values()), "unread": self.unread(),
                 "setup": getattr(self, "last_setup", None), "disk_full": self.disk.full}
 
     def _agent_public(self):
@@ -414,10 +432,13 @@ class Service:
             # The whole request is shown, with hidden characters spelled out, or it is refused.
             title, detail = visible(m.get("title"))[:300], visible(m.get("detail"))
             if len(detail) > ASK_MAX:
-                self._refuse_long(aid, title)
+                self._refuse(aid, "Refused: the request was too long to show in full, so nothing was run.", title, "ask_too_long")
                 return
         else:
             title, detail = clean(m.get("title"), 300), clean(m.get("detail"), 4000)
+        if aid not in self.asks and len(self.asks) >= MAX_ASKS:
+            self._refuse(aid, "Refused: too many requests were waiting, so this one was not run.", title, "ask_too_many")
+            return
         a = {"type": "ask", "ask_id": aid, "kind": kind, "title": title,
              "detail": detail, "options": opts,
              "free_text": bool(m.get("free_text")), "answerable": m.get("answerable", True) is not False}
@@ -425,12 +446,11 @@ class Service:
         self.state = "needs_you"
         self.broadcast(dict(a))
 
-    def _refuse_long(self, aid, title):
+    def _refuse(self, aid, text, title, why):
         if self.driver:
             self.driver.send({"type": "answer", "ask_id": aid, "choice": "deny"})
-        log("ask_too_long", ask_id=aid)
-        self.broadcast(dict(self._note("Refused: the request was too long to show in full, so nothing was run.",
-                                       visible(title)[:200])))
+        log(why, ask_id=aid)
+        self.broadcast(dict(self._note(text, visible(title)[:200])))
 
     def _background(self, n):
         if n != self.background:
@@ -610,20 +630,38 @@ class Service:
         self.broadcast({**base, "state": "waiting", "reason": ""})
         self.sends[sid] = asyncio.create_task(self._drop(sid, base, fd, name, ip, held))
 
+    def _still(self, fd):
+        """A nameless private copy of the open file, ready to be read from the start."""
+        with tempfile.TemporaryFile(dir=self.state_d) as out:
+            for b in openfile.blocks(fd):
+                out.write(b)
+            out.flush()
+            out.seek(0)
+            return os.dup(out.fileno())
+
     async def _drop(self, sid, base, fd, name, ip, held=None):
         state, reason = "failed", "Couldn't send"
         try:
             async with self.send_turn:
-                if os.fstat(fd).st_size > openfile.MAX_BYTES:       # it may have grown while it waited its turn
-                    reason = "Larger than 100 MB"
+                # It may have grown while it waited its turn, and could go on growing while tailscale reads it
+                # to the end. So tailscale gets a copy that is finished, at most 100 MB, and has no name.
+                try:
+                    copy = await asyncio.to_thread(self._still, fd)
+                except ValueError as e:
+                    reason = str(e)[:1].upper() + str(e)[1:]
                     return
+                except OSError:
+                    reason = "No room to copy the file"
+                    return
+                os.close(fd)
+                fd = copy
                 exe = shutil.which("tailscale") or "tailscale"
                 # "-" is standard input: the checked file itself. --name gives it its plain name.
                 proc = await asyncio.create_subprocess_exec(exe, "file", "cp", f"--name={name}", "-", ip + ":",
                                                             stdin=fd, stdout=asyncio.subprocess.DEVNULL,
                                                             stderr=asyncio.subprocess.PIPE)
                 try:
-                    _, err = await asyncio.wait_for(proc.communicate(), SEND_TIMEOUT)
+                    err = await asyncio.wait_for(_last_words(proc), SEND_TIMEOUT)
                     if proc.returncode == 0:
                         state, reason = "sent", ""
                     else:
@@ -879,14 +917,7 @@ class Service:
         if self.remote:
             snap = {**snap, "agent": None, "entries": [], "ask": []}      # never passed on
         snap = self.for_peer(snap)
-        # The whole answer is one line, and the other side drops a line over MAX_LINE. Newest first, half of that.
-        keep, left = [], MAX_LINE // 2
-        for e in reversed(snap["entries"]):
-            left -= len(json.dumps(e)) + 2
-            if left < 0 and keep:
-                break
-            keep.append(e)
-        snap["entries"] = keep[::-1]
+        snap["entries"] = outpipe.newest(snap["entries"])
         return {**snap, "peer": True, "files": 1, "reset": reset, "thread": self.thread_id}
 
     def peer_agents(self):
@@ -1022,7 +1053,11 @@ class Service:
         self.disk.forget(p)
         self.rewrite_at = MAX_THREAD_FILE
         if p.exists():
-            os.replace(p, self.state_d / f"thread-{int(time.time())}.jsonl")
+            at = int(time.time())
+            while (old := self.state_d / f"thread-{at}.jsonl").exists():
+                at += 1
+            os.replace(p, old)
+            self._sweep_old()
         if self.cfg:
             rp = self.state_d / "agents" / self.cfg["kind"] / "resume.json"
             self.disk.forget(rp)
@@ -1036,6 +1071,22 @@ class Service:
         self.state = "ready" if self.cfg else "none"
         self.broadcast({**self.snapshot(), "reset": True})
         return None
+
+    def _sweep_old(self):
+        """Older conversations are kept up to MAX_OLD together. The one just put away always stays."""
+        rows = []
+        for p in self.state_d.glob("thread-*.jsonl"):
+            n = p.name[len("thread-"):-len(".jsonl")]
+            if n.isdigit() and p.is_file() and not p.is_symlink():
+                rows.append((int(n), _size(p), p))
+        total = 0
+        for i, (_, size, p) in enumerate(sorted(rows, reverse=True)):
+            total += size
+            if i and total > int(transfer.env_num("AGENTCORNER_OLD_CAP", MAX_OLD)):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
     # ---- socket ------------------------------------------------------
     async def client(self, r, w):
@@ -1089,7 +1140,12 @@ class Service:
                     reply = self.err("internal", "Something went wrong")
                 if reply:
                     w.write((json.dumps(reply) + "\n").encode())
-                await w.drain()
+                try:
+                    await asyncio.wait_for(w.drain(), transfer.env_num("AGENTCORNER_STALL_WAIT", STALL_WAIT))
+                except asyncio.TimeoutError:
+                    log("client_stalled")
+                    w.transport.abort()
+                    break
         except (ConnectionError, OSError):
             pass
         finally:

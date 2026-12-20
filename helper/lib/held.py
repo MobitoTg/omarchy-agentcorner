@@ -73,13 +73,8 @@ class Held:
         n = 0
         with open(dest, "xb") as out:
             os.chmod(dest, 0o600)
-            while True:
-                b = os.read(fd, 1 << 20)
-                if not b:
-                    break
+            for b in openfile.blocks(fd):       # ValueError if it grew after it was checked
                 n += len(b)
-                if n > openfile.MAX_BYTES:       # grew after it was checked
-                    raise ValueError
                 out.write(b)
             out.flush()
             os.fsync(out.fileno())

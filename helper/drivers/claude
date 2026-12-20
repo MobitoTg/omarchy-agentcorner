@@ -17,10 +17,13 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import capped  # noqa: E402
 import chatscope  # noqa: E402
 import secretnames  # noqa: E402
 from askdetail import cut, detail_of  # noqa: E402
+from files import open_plain  # noqa: E402
 from prompt import prompt_text  # noqa: E402
+import recent  # noqa: E402
 from texts import t  # noqa: E402
 
 MIN = (2, 1, 346)
@@ -74,8 +77,8 @@ def own_names():
     for d, _, names in os.walk(top):
         for n in [n for n in names if n.endswith(".md")][:200]:
             try:
-                with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
-                    head = f.read(4000)
+                with open_plain(os.path.join(d, n)) as f:
+                    head = f.read(4000).decode("utf-8", "replace")
             except OSError:
                 continue
             m = re.match(r"---\s*\n(?:.*\n)*?name:[ \t]*(.+)", head.split("\n---", 1)[0])
@@ -127,7 +130,7 @@ def probe():
         return out_
     out_["installed"] = True
     try:
-        v = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
+        _, v = capped.run([exe, "--version"], 5)
         m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
         if m:
             out_["version"] = ".".join(m.groups())
@@ -135,8 +138,8 @@ def probe():
             if not out_["supported"]:
                 out_["note"] = "needs %d.%d.%d or newer" % MIN
         # Only the yes/no is read; the rest of the output, including the account, is dropped.
-        a = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=8)
-        out_["signed_in"] = bool(json.loads(a.stdout).get("loggedIn"))
+        _, a = capped.run([exe, "auth", "status"], 8)
+        out_["signed_in"] = bool(json.loads(a).get("loggedIn"))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     global WAIT
@@ -187,14 +190,14 @@ class Claude:
         self.turns = 0
         self.reads = 0
         self.asks = {}                 # ask id -> pending request
-        self.denied = set()
+        self.denied = recent.Ids()
         self.chat_ok = set()           # what the user allowed for this chat (chatscope); memory only, gone with the driver
-        self.known = {}                # tool use id -> (running text, done text)
+        self.known = recent.Steps()                # tool use id -> (running text, done text)
         self.own = False               # a turn Claude began itself, after background work ended
         self.held = None               # a message that came during such a turn
-        self.tasks = {}                # task id -> tool use id
+        self.tasks = recent.Steps()                # task id -> tool use id
         self.bg = set()                # ids of the tasks still running in the background
-        self.ended = set()             # background tasks whose row is settled
+        self.ended = recent.Ids()             # background tasks whose row is settled
         self.ctl_wait = {}
         self.closing = False
         self.probing = False
@@ -263,14 +266,23 @@ class Claude:
                 line = await proc.stdout.readline()
             except (ValueError, asyncio.LimitOverrunError):
                 continue
+            except OSError:
+                break
             if not line:
                 break
             try:
                 e = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
-            if isinstance(e, dict):
+            if not isinstance(e, dict):
+                continue
+            try:
                 self.on_event(e)
+            except Exception:
+                # Not shaped as expected: leave it out and read on. A question is a no.
+                if e.get("type") == "control_request":
+                    self.write({"type": "control_response", "response": {
+                        "subtype": "error", "request_id": e.get("request_id"), "error": "not understood"}})
         for fut in self.ctl_wait.values():
             if not fut.done():
                 fut.set_result(None)

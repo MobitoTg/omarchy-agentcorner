@@ -48,9 +48,8 @@ def load():
     if dst.st_uid != os.getuid() or dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return [], "writable"
     try:
-        with open(p, encoding="utf-8") as f:
-            doc = json.load(f)
-    except (OSError, ValueError):
+        doc = json.loads(files.read_capped(p))
+    except (OSError, ValueError, RecursionError):
         return [], "damaged"
     if not isinstance(doc, dict) or doc.get("v") != 1 or not isinstance(doc.get("agents"), list):
         return [], "damaged"

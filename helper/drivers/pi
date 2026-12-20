@@ -13,9 +13,12 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import capped  # noqa: E402
 import localmodel  # noqa: E402
 from askdetail import cut  # noqa: E402
+from files import read_capped  # noqa: E402
 from prompt import prompt_text  # noqa: E402
+import recent  # noqa: E402
 
 GATE = os.path.join(HERE, "pi-gate.ts")
 GATE_LINE = "agentcorner-gate:1"
@@ -36,18 +39,16 @@ def out(**o):
 
 def run(argv, timeout=6):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        return r.returncode, r.stdout
+        return capped.run(argv, timeout)
     except (OSError, subprocess.SubprocessError):
         return 1, ""
 
 
 def read_json(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            v = json.load(f)
+        v = json.loads(read_capped(path))
         return v if isinstance(v, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -156,8 +157,8 @@ class Pi:
         self.turn = None               # {"id", "n"}
         self.turns = 0
         self.asks = {}                 # ui request id -> tool call id
-        self.denied = set()
-        self.known = {}                # tool call id -> (running text, done text)
+        self.denied = recent.Ids()
+        self.known = recent.Steps()                # tool call id -> (running text, done text)
         self.reads = 0
         self.rpc_wait = {}
         self.closing = False
@@ -234,15 +235,26 @@ class Pi:
     # --- reading what Pi says ---
     async def read_pi(self, proc):
         while True:
-            line = await proc.stdout.readline()
+            try:
+                line = await proc.stdout.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                continue
+            except OSError:
+                break
             if not line:
                 break
             try:
                 e = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
-            if isinstance(e, dict):
+            if not isinstance(e, dict):
+                continue
+            try:
                 self.on_event(e)
+            except Exception:
+                # Not shaped as expected: leave it out and read on. A question is a no.
+                if e.get("type") == "extension_ui_request":
+                    self.send_pi({"type": "extension_ui_response", "id": e.get("id"), "cancelled": True})
         if proc is self.proc and not self.closing and not self.restarting:
             out(type="state", state="offline", detail="Pi stopped")
             os._exit(2)

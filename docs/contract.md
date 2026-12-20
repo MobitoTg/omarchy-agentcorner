@@ -15,7 +15,8 @@ folder with no arguments, or as `<driver> probe` to ask what is installed.
 `supported` (true/false/"unknown"), `note`, optional `hidden`, and:
 - `asks` (true/false/"unknown"): can the driver confirm that this agent will ask before changing
   files or running commands. `asks_note`: one plain line saying why not.
-- `sign_in`: a command (list of strings) that signs the agent in, or null.
+- `sign_in`: a command (list of strings) that signs the agent in, or null. The panel never runs it: the sign-in
+  button uses its own fixed command, so only the built-in agents have one. Say how to sign in in `note`.
 - `model`: `{name, local (true/false/"unknown"), state}` where state is `ready`, `stopped`,
   `loading`, `none` or `unknown`.
 - `profiles`: optional list of `{id, plain, usual}`: the user's own set-ups of this agent, the plain program
@@ -229,14 +230,14 @@ and the 5-minute idle close; the process stays up while attached.
 - `signed_in` is `false` only when the agent says so. `"unknown"` and `"not_needed"` stay attachable.
 - `send.files` are paths the user chose. Each is checked (one regular file, no link, at most 100 MB, no key or `.env` style name, at most 8) and copied into `<folder>/.agentcorner-inbox/` under a plain name; the copy's path goes to the driver, which names the files for the agent after the user's words (`lib/prompt.py`). Refusals come back as an `error` with code `file_refused`.
 - Message `files` are rows `{name, path, where, how}`. Only real files inside the work folder become rows. `how` is `open` or `show`.
-- `open {path}` -> `opened {path, how}`. Scripts, programs, `.desktop` files, web pages, anything with an execute bit or starting with `#!` or an ELF header are only shown in the file manager (the folder is passed, never the file). Paths outside the work folder are refused.
+- `open {path}` -> `opened {path, how}`. Scripts, programs, `.desktop` files, web pages, anything with an execute bit or starting with `#!` or an ELF header are only shown in the file manager (the folder is passed, never the file). So are files over 100 MB. Any other file is copied from the open file that was judged into `<state>/opened/<id>/<name>`, read-only, judged once more there, and that copy is what opens: the agent's own path is never handed to the opener. Paths outside the work folder are refused.
 - OpenCode outside reads: checked with a real OpenCode 2.5.1 run through the driver. A read of a harmless file outside the folder (once under /tmp, once under the home cache) raised a permission request that was denied. So the old gap did not reproduce; if a later OpenCode version stops asking, add a sentence to its before-attaching note.
 
 ## Machines and Taildrop (step 9)
 
 - `machines` -> `machines {state, self{name,os}, devices[{id, name, os, online, since, can_send, reason}]}`. `state` is `not_installed`, `stopped`, `signed_out`, `running` or `unknown`. Only the user's own untagged devices are listed. `id` is the device's Tailscale address; names are untrusted text and are never used to address a device. `since` is set only for an offline device with a real time. Nothing can be sent unless `running`.
 - `send_file {path, device, source}` -> `send_state {sid, device, name, state, reason}` with `state` `waiting`, then `sent` (only when `tailscale file cp` exits 0) or `failed`. `source` is `machines` (any file the user chose) or `chat` (must be inside the work folder). Refusals: a relative path, a folder, a link, a file over 100 MB, key or `.env` style names, a device not in a fresh list of own online devices that can receive. They come back as `error` code `bad_send`; 4 sends run at once, the rest wait their turn, and past 20 the answer is `busy`.
-- The file is opened once (no links followed, no waiting on a pipe) and every check runs on that open file: it is a regular file, at most 100 MB, its real location (from `/proc/self/fd`) is inside the folder for `chat` and its real name is not a key or `.env` style name. That same open file is then given to tailscale as its input, so swapping the path afterwards, even during the device lookup, changes nothing. argv is `tailscale file cp --name=<name> - <address>:`, run without a shell. The name check is on names only: a secret copied to an innocent name is not detected. Only a panel message starts a send, and the panel sends it only from a click. Driver messages are never routed to it, so nothing an agent says can start one.
+- The file is opened once (no links followed, no waiting on a pipe) and every check runs on that open file: it is a regular file, at most 100 MB, its real location (from `/proc/self/fd`) is inside the folder for `chat` and its real name is not a key or `.env` style name. When its turn comes, that same open file is copied to a nameless private file, at most 100 MB and 120 seconds, and tailscale reads that copy. So swapping the path or adding to the file afterwards, even during the device lookup, changes nothing. argv is `tailscale file cp --name=<name> - <address>:`, run without a shell. The name check is on names only: a secret copied to an innocent name is not detected. Only a panel message starts a send, and the panel sends it only from a click. Driver messages are never routed to it, so nothing an agent says can start one.
 - The panel polls `machines` every 15 s while Machines or Files shows (and the panel is open), every 30 s while a send waits or a device send is held, and otherwise never. A closed panel never polls. The service polls Tailscale itself only while a device send is held (every 30 s) and never otherwise (`tests/test_machines.py` HeldSends, `tests/test_polling.py`).
 - Progress percentages: not built. `tailscale file cp --update-interval` writes progress to stderr only when stderr is a terminal (`cmd/tailscale/cli/file.go`: `updateInterval > 0 && isatty.IsTerminal(os.Stderr.Fd())`), so a service cannot read it. The panel shows "Sending". Read from the Tailscale source, not tried against a real send.
 - Drag and drop: not built. The Files tab picks a file by click (`omarchy-file-select`).
@@ -284,3 +285,10 @@ display `level` of `asked`, `acts`, `unknown`, `checking` or `added` (never chec
 `check_reason` (the short reason, for `unknown`). The level for attach (`accept_untested`) is still decided by
 `tested` or not: an `asked` agent still needs the warning step. Only a card's "Not tested" line is dropped for `asked`.
 Turn the check off with `AGENTCORNER_ASK_CHECK=0` (tests do); `AGENTCORNER_CHECK_WAIT` is its time limit in seconds (90).
+
+## Limits on what others control
+
+- A file's size is checked when it is opened and again while it is read: every copy and checksum goes through `openfile.blocks`, which stops at 100 MB or 120 seconds.
+- A panel, peer, driver or agent that stops reading is never buffered for without end (`lib/outpipe.py`): past 32 MB unread the connection is dropped or the program ended. A client that doesn't take its reply within 60 seconds is dropped. It can connect again and gets a fresh snapshot.
+- An upload or fetch has a total time limit as well as an idle one, so one that trickles can't hold a slot.
+- The model health check (`lib/localmodel.py`) looks a name up once, connects only to a loopback, private, link-local or tailnet address from that answer, reads only the status line, follows no redirect and uses no proxy.

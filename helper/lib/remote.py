@@ -17,6 +17,7 @@ import time
 import files
 import chatscope
 import openfile
+import outpipe
 import setup
 import transfer
 from log import log
@@ -315,11 +316,7 @@ class Remote:
         return self.dir / "thread.jsonl"
 
     def _load(self):
-        try:
-            with open(self._path(), errors="replace") as f:
-                lines = f.read().splitlines()
-        except OSError:
-            lines = []
+        lines = files.tail_lines(self._path())
         by_n = {}
         for l in lines:
             try:
@@ -412,7 +409,7 @@ class Remote:
         es = [e for e in self.entries if after is None or e["n"] > after]
         return {"type": "snapshot", "agent": self.agent_view(), "state": self.view_state(), "reason": self.reason if self.online else None,
                 "detail": self.detail if self.online else "", "background": self.background if self.online else 0,
-                "entries": es[-TAIL:], "ask": [self.ask_view(a) for a in self.asks.values()], "unread": self.unread(),
+                "entries": outpipe.newest(es[-TAIL:]), "ask": [self.ask_view(a) for a in self.asks.values()], "unread": self.unread(),
                 "setup": getattr(self.svc, "last_setup", None), "link": self.link_view(), "outbox": self.outbox_view()["items"]}
 
     def out(self, obj):
@@ -484,13 +481,8 @@ class Remote:
                 h, n = hashlib.sha256(), 0
                 with open(dest, "wb") as out:
                     os.chmod(dest, 0o600)
-                    while True:
-                        b = os.read(fd, 1 << 20)
-                        if not b:
-                            break
+                    for b in openfile.blocks(fd):       # ValueError if it grew after it was checked
                         n += len(b)
-                        if n > openfile.MAX_BYTES:
-                            raise ValueError
                         h.update(b)
                         out.write(b)
                     out.flush()
@@ -578,10 +570,9 @@ class Remote:
         if not self.online or p is None or p.stdin is None or p.stdin.is_closing():
             return False
         try:
-            p.stdin.write((json.dumps(obj) + "\n").encode())
+            return outpipe.put(p.stdin, (json.dumps(obj) + "\n").encode())
         except (OSError, RuntimeError):
             return False
-        return True
 
     def pump(self):
         """Send the first waiting message, if the link is up and nothing is on its way. One at a time keeps the order."""

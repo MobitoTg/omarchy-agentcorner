@@ -51,5 +51,7 @@ echo "Changed:"; printf '  - %s\n' "${did[@]}"
 if (( ! purge && ! for_update )); then
   echo "Kept (delete them yourself, or run: $0 --purge):"
   echo "  - settings and added agents: $config"
-  echo "  - the conversation and the agent's state: $state"
+  echo "  - $state, which holds:"
+  echo "      the conversation and older ones, and the agent's state"
+  echo "      copies of files you opened, and of files waiting for a device or computer that was not reachable"
 fi

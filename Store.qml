@@ -62,6 +62,7 @@ Item {
   readonly property bool labelShown: agent !== null && agent.level !== "tested"
 
   readonly property ListModel thread: ListModel {}
+  readonly property int maxRows: 1000   // an agent that never stops must not fill the desktop's memory
   property int counter: 0
 
   // Poll Tailscale only while Machines or Files is open (15 s), or slowly while a send is waiting (30 s).
@@ -159,11 +160,13 @@ Item {
       filesJson: e.files && e.files.length ? JSON.stringify(e.files.map(function(f) {
         return typeof f === "string" ? { name: f, path: "", where: "", how: "" } : f })) : ""
     }
-    for (var i = 0; i < thread.count; i++) {
+    for (var i = thread.count - 1; i >= 0; i--) {
       var r = thread.get(i)
       if (r.kind === row.kind && r.eid === row.eid && row.eid !== "") { thread.set(i, row); return }
     }
     thread.append(row)
+    // The service keeps the rest. Dropped a block at a time, so it doesn't happen on every message.
+    if (thread.count > maxRows + 100) thread.remove(0, thread.count - maxRows)
   }
 
   function dropAsk(id) {

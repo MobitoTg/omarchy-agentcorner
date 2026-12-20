@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 
+import capped
 from sanitize import clean
 
 _IP = re.compile(r"[0-9a-fA-F:.]{3,45}")
@@ -14,8 +15,8 @@ def status():
     if not exe:
         return {"installed": False, "state": "not_installed", "devices": 0}
     try:
-        r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=5)
-        d = json.loads(r.stdout)
+        _, text = capped.run([exe, "status", "--json"], 5)
+        d = json.loads(text)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"installed": True, "state": "unknown", "devices": 0}
     backend = d.get("BackendState", "")
@@ -39,8 +40,8 @@ def _read():
     if not exe:
         return None, {"state": "not_installed"}
     try:
-        r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=6)
-        d = json.loads(r.stdout)
+        _, text = capped.run([exe, "status", "--json"], 6)
+        d = json.loads(text)
         if not isinstance(d, dict):
             raise ValueError
     except (OSError, ValueError, subprocess.TimeoutExpired):

@@ -155,6 +155,11 @@ Item {
     opencode: "omarchy-install-ai-cli opencode",
     pi: "omarchy-pkg-add-curated pi-coding-agent"
   })
+  readonly property var signIns: ({
+    claude: ["claude", "auth", "login"],
+    opencode: ["opencode", "auth", "login"],
+    pi: ["pi"]
+  })
   Process { id: installer }
   function install(kind) {
     if (installers[kind]) {
@@ -164,7 +169,7 @@ Item {
     leave()
   }
   Process { id: howto; command: ["xdg-open", Qt.resolvedUrl("../docs/own-agent.md").toString().replace("file://", "")] }
-  Process { id: signin; command: root.chosen ? ["omarchy-launch-tui"].concat(root.chosen.sign_in || []) : ["true"] }
+  Process { id: signin; command: root.chosen ? ["omarchy-launch-tui"].concat(root.signIns[root.chosen.kind] || ["true"]) : ["true"] }
   Process {
     id: picker
     command: ["omarchy-file-select", "--directory", "--title", strings.t("folder.title")]
@@ -399,7 +404,7 @@ Item {
                   onClicked: root.askRemove(ar.modelData)
                 }
                 Btn {
-                  visible: ar.plain && !ar.modelData.unbuilt && !ar.absent && ar.signedOut && !!ar.modelData.sign_in
+                  visible: ar.plain && !ar.modelData.unbuilt && !ar.absent && ar.signedOut && !!ar.modelData.sign_in && !!root.signIns[ar.modelData.kind]
                   label: strings.t("setup.signin")
                   onClicked: { root.chosen = ar.modelData; signin.running = true; root.leave() }
                 }

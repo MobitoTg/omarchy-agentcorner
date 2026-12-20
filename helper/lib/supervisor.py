@@ -4,6 +4,7 @@ import json
 import os
 import signal
 
+import outpipe
 from log import log
 from paths import MAX_LINE
 
@@ -86,8 +87,10 @@ class Driver:
     def send(self, obj):
         if self.alive:
             try:
-                self.proc.stdin.write((json.dumps(obj) + "\n").encode())
-                return True
+                if outpipe.put(self.proc.stdin, (json.dumps(obj) + "\n").encode()):
+                    return True
+                log("driver_stopped_reading")       # it is stuck: end it, and the chat says it was cut off
+                self.proc.kill()
             except (BrokenPipeError, ConnectionResetError):
                 pass
         return False

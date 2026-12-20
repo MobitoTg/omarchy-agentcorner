@@ -14,10 +14,12 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import capped  # noqa: E402
 import localmodel  # noqa: E402
 import secretnames  # noqa: E402
 from acp import AcpError  # noqa: E402
 from acpsession import Session, describe, out, serve  # noqa: E402,F401
+from files import read_capped  # noqa: E402
 
 # OpenCode's "*" also crosses "/", so "*name" covers the file in any folder.
 SECRET_READS = ["*" + f.lstrip("*") for f in secretnames.FILES] \
@@ -45,9 +47,7 @@ WHY = {
 
 def run(argv, timeout=10, env=None, cwd=None):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                           env=env, cwd=cwd)
-        return r.returncode, r.stdout
+        return capped.run(argv, timeout, env=env, cwd=cwd)
     except (OSError, subprocess.SubprocessError):
         return 1, ""
 
@@ -151,10 +151,9 @@ def _jsonc(text):
 
 def load_cfg(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            v = json.loads(_jsonc(f.read()))
+        v = json.loads(_jsonc(read_capped(path, 1 << 20).decode("utf-8")))
         return v if isinstance(v, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 

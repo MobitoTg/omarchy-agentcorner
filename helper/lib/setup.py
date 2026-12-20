@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import added
+import capped
 import paths
 import tailscale
 from sanitize import clean
@@ -85,6 +86,9 @@ def shown_level(kind):
     return added.level_of(row) if row else "added"
 
 
+DRIVER_MAX = 8 << 20        # a larger driver can't be accepted
+
+
 def fingerprint(kind):
     """What the user accepted for an untested agent: the script's contents. None if it can't be read."""
     if kind.startswith(ADDED_PREFIX):
@@ -93,7 +97,8 @@ def fingerprint(kind):
     p = driver_path(kind)
     try:
         with open(p, "rb") as f:
-            return "sha256:" + hashlib.sha256(f.read()).hexdigest()
+            b = f.read(DRIVER_MAX + 1)
+        return "sha256:" + hashlib.sha256(b).hexdigest() if len(b) <= DRIVER_MAX else None
     except (OSError, TypeError):
         return None
 
@@ -123,8 +128,8 @@ def probe(kind):
             "version": None, "supported": "unknown", "note": "", "asks": "unknown", "asks_note": "",
             "sign_in": None, "model": None}
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=8)
-        d = json.loads(r.stdout.strip().splitlines()[-1])
+        _, text = capped.run(argv, 8, 1 << 20)
+        d = json.loads(text.strip().splitlines()[-1])
         if not isinstance(d, dict):
             raise ValueError
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):

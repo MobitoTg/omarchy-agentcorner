@@ -4,6 +4,8 @@ It advertises no file or terminal abilities, so the agent has to do its own work
 import asyncio
 import json
 
+import outpipe
+
 
 class AcpError(Exception):
     def __init__(self, message="", code=None):
@@ -28,7 +30,8 @@ class Acp:
     def _write(self, o):
         o["jsonrpc"] = "2.0"
         try:
-            self.proc.stdin.write((json.dumps(o) + "\n").encode())
+            if not outpipe.put(self.proc.stdin, (json.dumps(o) + "\n").encode()):
+                self.proc.kill()        # it asks and asks but never reads the answers
         except (OSError, AttributeError):
             pass
 
@@ -54,32 +57,39 @@ class Acp:
                 line = await self.proc.stdout.readline()
             except (ValueError, asyncio.LimitOverrunError):
                 continue
+            except OSError:
+                break
             if not line:
                 break
             try:
                 m = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(m, dict):
                 continue
-            if "method" in m and "id" in m:
-                asyncio.create_task(self._serve(m))
-            elif "method" in m:
-                self.on_notify(m["method"], m.get("params") or {})
-            elif m.get("id") in self.wait:
-                f = self.wait[m["id"]]
-                if f.done():
-                    continue
-                if "error" in m:
-                    e = m["error"]
-                    f.set_exception(AcpError(str((e or {}).get("message", e))[:200],
-                                             (e or {}).get("code") if isinstance(e, dict) else None))
-                else:
-                    f.set_result(m.get("result") or {})
+            try:
+                self._take(m)
+            except Exception:
+                continue            # not shaped as the protocol says: leave it out and read on
         self.closed.set()
         for f in self.wait.values():
             if not f.done():
                 f.set_exception(AcpError("the agent program stopped"))
+
+    def _take(self, m):
+        if "method" in m and "id" in m:
+            asyncio.create_task(self._serve(m))
+        elif "method" in m:
+            self.on_notify(m["method"], m.get("params") or {})
+        elif m.get("id") in self.wait:
+            f = self.wait[m["id"]]
+            if f.done():
+                return
+            if "error" in m:
+                e = m["error"] if isinstance(m["error"], dict) else {"message": m["error"]}
+                f.set_exception(AcpError(str(e.get("message", e))[:200], e.get("code")))
+            else:
+                f.set_result(m.get("result") or {})
 
     async def _serve(self, m):
         try:

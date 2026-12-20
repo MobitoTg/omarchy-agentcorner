@@ -1,9 +1,47 @@
 """Small helpers for files only this user can read."""
 import json
 import os
+import stat
 
 LATE_LINES = 5000               # what is kept in memory for one log while the disk is full
 LATE_BYTES = 16 << 20
+JSON_MAX = 8 << 20              # a settings or state file larger than this is not ours
+LOG_MAX = 64 << 20              # of a log, at most this much of its end is read back
+
+
+def open_plain(path, follow=True):
+    """Open a file to read it, or raise OSError when it is anything but a file. An agent can put a named pipe
+    where a file is expected, and opening one the usual way would wait for ever."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow else os.O_NOFOLLOW))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_capped(path, cap=JSON_MAX):
+    """The whole of a file, or OSError when it is larger than `cap` or not a file."""
+    with open_plain(path) as f:
+        b = f.read(cap + 1)
+    if len(b) > cap:
+        raise OSError("too large")
+    return b
+
+
+def tail_lines(path, cap=LOG_MAX):
+    """The lines at the end of a log, never more than `cap` bytes of them."""
+    try:
+        with open_plain(path) as f:
+            start = max(0, os.fstat(f.fileno()).st_size - cap)
+            f.seek(start)
+            b = f.read(cap)
+    except OSError:
+        return []
+    lines = b.decode("utf-8", "replace").splitlines()
+    return lines[1:] if start else lines        # the first one is most likely cut
 
 
 def _write_all(fd, b):
@@ -31,9 +69,8 @@ def write_private(path, data):
 
 def read_json(path, default=None):
     try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+        return json.loads(read_capped(path))
+    except (OSError, ValueError, RecursionError):
         return default
 
 

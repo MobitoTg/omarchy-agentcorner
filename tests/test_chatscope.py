@@ -1,8 +1,10 @@
 """What one "for this chat" click may cover."""
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from harness import ROOT
 
@@ -54,9 +56,10 @@ class Scope(unittest.TestCase):
         for k in ("read", "delete", "move", "other", "switch_mode", None, []):
             self.assertIsNone(acp(kind=k, rawInput={"path": "a.txt"}), k)
 
-    def test_a_file_swapped_before_opening_is_not_opened(self):
+    def test_a_file_swapped_before_opening_never_reaches_the_opener(self):
         p, real = self.f + "/a.txt", openfile._judge
-        open(p, "w").close()
+        with open(p, "w") as f:
+            f.write("mine")
         n = []
 
         def swap(*a):
@@ -67,13 +70,18 @@ class Scope(unittest.TestCase):
             n.append(1)
             return r
         openfile._judge = swap
-        os.environ["AGENTCORNER_OPENER"] = "/bin/false"
+        home = tempfile.mkdtemp(prefix="lp-home-")
         try:
-            self.assertIsNone(openfile.launch(p, self.f))
+            with mock.patch.dict(os.environ, {"AGENTCORNER_HOME": home}), \
+                    mock.patch.object(openfile.subprocess, "Popen") as popen:
+                self.assertEqual(openfile.launch(p, self.f), "open")
+            got = popen.call_args[0][0][1]
+            self.assertTrue(got.startswith(home))
+            self.assertEqual(open(got).read(), "mine")      # the file that was judged, not the link's target
         finally:
             openfile._judge = real
-            del os.environ["AGENTCORNER_OPENER"]
-        self.assertEqual(len(n), 2)
+            shutil.rmtree(home, ignore_errors=True)
+        self.assertEqual(len(n), 1)
 
 
 if __name__ == "__main__":

@@ -6,10 +6,15 @@ import shutil
 import stat
 import subprocess
 import time
+import uuid
 
+from paths import private_dir, state_dir
 from sanitize import clean
 
 MAX_BYTES = 100 * 1024 * 1024
+COPY_WAIT = 120                 # seconds to read one file on this computer, start to end
+OPENED_KEEP = 86400             # copies made for Open are removed after a day,
+OPENED_MAX = 10                 # and there are never more than this many
 MAX_FILES = 8
 INBOX = ".agentcorner-inbox"
 
@@ -43,9 +48,24 @@ def _unsafe(fd, st, name):
     return head[:2] == b"#!" or head == b"\x7fELF"
 
 
+def blocks(fd, limit=None, wait=COPY_WAIT):
+    """An open file's bytes from the start, block by block. The size was checked earlier, but a file can grow
+    while it is read: past `limit` bytes or `wait` seconds this raises ValueError. Every copy and checksum of
+    a file someone else may be writing goes through here."""
+    limit = MAX_BYTES if limit is None else limit
+    n, end = 0, time.monotonic() + wait
+    while b := os.pread(fd, 1 << 20, n):
+        n += len(b)
+        if n > limit:
+            raise ValueError("larger than 100 MB")
+        if time.monotonic() > end:
+            raise ValueError("took too long to read")
+        yield b
+
+
 def _judge(path, folder):
-    """(what to do, its path, (device, inode) of the judged file), or None. Place, kind and content are all
-    read from one open file, so a name swapped half way can't mix one file's answer with another's."""
+    """(what to do, its path, the judged file still open), or None. Place, kind and content are all read from
+    one open file, so a name swapped half way can't mix one file's answer with another's. The caller closes it."""
     p = inside(path, folder)
     if not p:
         return None
@@ -56,33 +76,78 @@ def _judge(path, folder):
     try:
         st = os.fstat(fd)
         real = os.readlink(f"/proc/self/fd/{fd}")
-        if not stat.S_ISREG(st.st_mode) or real != p:       # a folder on the way was swapped for a link
-            return None
-        ident = (st.st_dev, st.st_ino)
-        return ("show", os.path.dirname(p), ident) if _unsafe(fd, st, os.path.basename(p)) else ("open", p, ident)
+        if stat.S_ISREG(st.st_mode) and real == p:       # else a folder on the way was swapped for a link
+            show = st.st_size > MAX_BYTES or _unsafe(fd, st, os.path.basename(p))
+            return ("show", os.path.dirname(p), fd) if show else ("open", p, fd)
     except OSError:
-        return None
-    finally:
-        os.close(fd)
+        pass
+    os.close(fd)
+    return None
 
 
 def plan(path, folder):
     """("open", file) or ("show", folder-of-file), or None when the file is not a real file in the folder."""
     j = _judge(path, folder)
-    return j[:2] if j else None
+    if not j:
+        return None
+    os.close(j[2])
+    return j[:2]
 
 
 def launch(path, folder):
-    """Open what was judged. The name is judged again right before it is handed over, and must still be the
-    same file. The opener takes a name, not an open file, so a program that already runs as you could still
-    swap it in the moment after; a private copy would close that, but then edits you save would be lost."""
-    pl = _judge(path, folder)
-    if not pl or _judge(path, folder) != pl:
+    """Open what was judged. The opener takes a name, and the agent can change what a name in its folder holds
+    at any moment, so it never gets that name: it gets a read-only copy, outside the folder, made from the
+    very file that was judged. A folder is handed over with a closing "/", which can only ever be a folder."""
+    j = _judge(path, folder)
+    if not j:
         return None
+    how, target, fd = j
+    try:
+        if how == "open":
+            try:
+                target = _opened_copy(fd, os.path.basename(target))
+            except (OSError, ValueError):       # no room, or it grew: show where it is instead
+                how, target = "show", os.path.dirname(target)
+    finally:
+        os.close(fd)
+    if how == "show":
+        target = target.rstrip("/") + "/"
     opener = os.environ.get("AGENTCORNER_OPENER") or "xdg-open"
-    subprocess.Popen([opener, pl[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    subprocess.Popen([opener, target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
-    return pl[0]
+    return how
+
+
+def _opened_copy(fd, name):
+    """A private read-only copy of the open file, under its own name. Judged once more on the finished copy:
+    the content may have changed since the first look, and the copy is what will be opened."""
+    top = private_dir(state_dir() / "opened")
+    sweep_opened(top, OPENED_MAX - 1)
+    d = private_dir(top / uuid.uuid4().hex)
+    try:
+        dest = d / name
+        with open(dest, "x+b") as out:
+            for b in blocks(fd):
+                out.write(b)
+            out.flush()
+            os.fchmod(out.fileno(), 0o400)
+            if _unsafe(out.fileno(), os.fstat(out.fileno()), name):
+                raise ValueError("changed into something that is not opened")
+        return str(dest)
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+
+
+def sweep_opened(top, keep=OPENED_MAX):
+    """Remove copies made for Open that are over a day old, and the oldest past `keep`."""
+    try:
+        rows = sorted(((e.stat(follow_symlinks=False).st_mtime, e.path) for e in os.scandir(top)), reverse=True)
+    except OSError:
+        return
+    for i, (t, p) in enumerate(rows):
+        if i >= keep or time.time() - t > OPENED_KEEP:
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def safe_name(name):
@@ -235,7 +300,7 @@ def to_inbox(path, folder):
     fd, real, r = open_checked(path)
     if r:
         return None, r
-    with os.fdopen(fd, "rb") as src:
+    with os.fdopen(fd, "rb"):
         try:
             d = inbox_dir(folder)
         except PermissionError as e:
@@ -243,8 +308,9 @@ def to_inbox(path, folder):
         part = os.path.join(d, f".part-{os.getpid()}-{time.monotonic_ns()}")
         try:
             with os.fdopen(new_part(d, os.path.basename(part)), "wb") as out:
-                shutil.copyfileobj(src, out, 1 << 20)
+                for b in blocks(fd):
+                    out.write(b)
             return place(part, d, real), None
-        except OSError:
+        except (OSError, ValueError):
             sweep_parts(d, f".part-{os.getpid()}-")
             return None, "could not be copied"
