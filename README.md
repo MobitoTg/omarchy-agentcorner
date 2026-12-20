@@ -45,7 +45,7 @@ Check the download first: `sha256sum -c agentcorner-0.1.0.tar.gz.sha256`.
 
 The service starts when the icon appears in the bar, as the user unit `agentcorner.service`. Click the icon to open the panel. Choose an agent (if you have made Claude Code agents of your own, also which of them, or plain Claude), choose a folder, read the warning about what that folder can load, and attach. `FIRST-TEST.md` in the bundle (`packaging/FIRST-TEST.md` in the repository) is a checklist to tick off.
 
-![Choosing an agent](assets/setup.png)
+![Choosing an agent](assets/choose-agent.png)
 
 Everything in the panel works from the keyboard: Tab moves between buttons, Enter or Space presses one, Alt+1 to Alt+3 switch sections and Escape closes the panel.
 
