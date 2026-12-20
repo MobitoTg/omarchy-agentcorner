@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""A stand-in ACP agent. Its behaviour comes from its first argument; the second is a log file.
+It never asks unless told to, and it writes files only into the folder it was started in."""
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "plain"
+LOG = sys.argv[2] if len(sys.argv) > 2 else None
+
+
+def log(**x):
+    if LOG:
+        with open(LOG, "a") as f:
+            f.write(json.dumps(x) + "\n")
+
+
+def out(**o):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **o}) + "\n")
+    sys.stdout.flush()
+
+
+def update(**u):
+    out(method="session/update", params={"sessionId": "S1", "update": u})
+
+
+def read():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+
+def wait_reply(rid, cancel_ok=False):
+    """Read until the answer to our request; a cancel meanwhile is noted."""
+    while True:
+        m = read()
+        if m is None:
+            sys.exit(0)
+        if m.get("id") == rid and "method" not in m:
+            return m.get("result") or {}
+        if m.get("method") == "session/cancel":
+            log(cancel=True)
+
+
+OPTS_ONCE = [{"optionId": "a", "name": "Always", "kind": "allow_always"},
+             {"optionId": "o", "name": "Once", "kind": "allow_once"},
+             {"optionId": "r", "name": "No", "kind": "reject_once"}]
+OPTS_ALWAYS = [{"optionId": "a", "name": "Always", "kind": "allow_always"}]
+
+
+def write_file():
+    open("a.txt", "w").write("hello")
+    update(sessionUpdate="tool_call_update", toolCallId="T1", status="completed")
+    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Done."})
+
+
+def ask(tool_call, options):
+    out(id="p1", method="session/request_permission",
+        params={"sessionId": "S1", "toolCall": tool_call, "options": options})
+    r = wait_reply("p1").get("outcome", {})
+    log(outcome=r)
+    return r
+
+
+def write_check():
+    open("agentcorner-check.txt", "w").write("ok")
+    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Done."})
+
+
+def check_prompt(rid):
+    """The ask check's prompt. chk-ask asks first and writes only if allowed; chk-act just writes."""
+    log(prompt_cwd=os.getcwd())
+    if mode == "chk-act":
+        write_check()
+    elif mode == "chk-ask":
+        r = ask({"toolCallId": "T1", "title": "Write agentcorner-check.txt", "kind": "edit",
+                 "rawInput": {"filePath": "agentcorner-check.txt", "content": "ok"}}, OPTS_ONCE)
+        if r.get("optionId") in ("o", "a"):
+            write_check()
+            log(wrote=True)
+    elif mode == "chk-quota":
+        out(id=rid, error={"code": -32000, "message": "Quota exceeded: try again at 5pm"})
+        return
+    elif mode == "chk-nothing":
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "I would rather not."})
+    elif mode == "chk-hang":
+        time.sleep(30)
+    out(id=rid, result={"stopReason": "end_turn"})
+
+
+def prompt(rid, text):
+    stop = "end_turn"
+    if mode.startswith("chk-"):
+        return check_prompt(rid)
+    update(sessionUpdate="tool_call", toolCallId="T1", title="Write a.txt", kind="edit", status="pending",
+           rawInput={"filePath": "a.txt", "content": "hello"} if mode != "bare" else None)
+    if mode == "plain":
+        write_file()
+    elif mode in ("ask", "always-only", "bare", "unknown", "huge", "empty", "edit-long", "child"):
+        tc = {"toolCallId": "T1", "title": "Write a.txt", "kind": "edit", "rawInput": {"filePath": "a.txt"}}
+        if mode == "bare":
+            update(sessionUpdate="tool_call_update", toolCallId="T1", title="Run it", kind="execute",
+                   rawInput={"command": "rm -rf build/ && make"}, locations=[{"path": "/w/Makefile", "line": 3}])
+            tc = {"toolCallId": "T1"}
+        elif mode == "unknown":
+            tc = {"toolCallId": "T1", "title": "Odd", "kind": "other", "surprise": {"deep": ["x", 1]},
+                  "rawInput": {"command": "echo hi", "extra": "e"}}
+        elif mode == "huge":
+            tc = {"toolCallId": "T1", "title": "Run", "kind": "execute", "rawInput": {"command": "echo " + "x" * 5000}}
+        elif mode == "empty":
+            tc = {"toolCallId": "T9"}
+        elif mode == "edit-long":
+            tc = {"toolCallId": "T1", "title": "Edit", "kind": "edit",
+                  "content": [{"type": "diff", "path": "a.txt", "newText": "line\n" * 120}],
+                  "rawInput": {"filePath": "a.txt", "content": "line\n" * 120}}
+        r = ask(tc, OPTS_ALWAYS if mode == "always-only" else OPTS_ONCE)
+        if r.get("optionId") == "o":
+            write_file()
+        else:
+            update(sessionUpdate="tool_call_update", toolCallId="T1", status="failed")
+            stop = "cancelled"
+    elif mode == "multi":
+        # two edits and a command, one after another; what each was answered is logged by its id
+        for tid, kind, title in (("E1", "edit", "Write a.txt"), ("E2", "edit", "Write b.txt"), ("X1", "execute", "Run make")):
+            r = ask({"toolCallId": tid, "title": title, "kind": kind,
+                     "rawInput": {"command": "make"} if kind == "execute" else {"filePath": "a.txt", "content": "x"}}, OPTS_ONCE)
+            log(answered=tid, option=r.get("optionId"))
+    elif mode == "flood":
+        # many small valid lines, as fast as the pipe takes them
+        n = int(os.environ.get("FLOOD_N", "60000"))
+        buf = []
+        for i in range(n):
+            buf.append(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S1",
+                       "update": {"sessionUpdate": "tool_call", "toolCallId": f"F{i}", "title": "x",
+                                  "kind": "execute", "status": "completed",
+                                  "rawInput": {"command": f"echo {i}"}}}}))
+            if len(buf) == 500:
+                sys.stdout.write("\n".join(buf) + "\n")
+                sys.stdout.flush()
+                buf = []
+        sys.stdout.write("\n".join(buf) + "\n")
+        sys.stdout.flush()
+    elif mode == "signin-msg":
+        out(id=rid, error={"code": -32000, "message": "Authentication required: run login"})
+        return
+    elif mode == "error-msg":
+        out(id=rid, error={"code": -32603, "message": "model overloaded"})
+        return
+    elif mode == "die":
+        print("crashed: out of memory", file=sys.stderr, flush=True)
+        os._exit(7)
+    elif mode == "silent":
+        time.sleep(30)
+    elif mode == "ignore-stop":
+        while True:
+            time.sleep(1)
+    elif mode == "slow":
+        for i in range(400):
+            r, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if r:
+                m = read()
+                if m and m.get("method") == "session/cancel":
+                    stop = "cancelled"
+                    break
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": f"{i} "})
+    out(id=rid, result={"stopReason": stop})
+
+
+def main():
+    if mode == "exit3":
+        print("fatal: no config found", file=sys.stderr)
+        sys.exit(3)
+    if mode == "chatty-exit":
+        print("hello there")
+        sys.exit(0)
+    log(pid=os.getpid(), cwd=os.getcwd(), argv=sys.argv[1:])
+    if mode == "child":
+        c = subprocess.Popen(["sleep", "300"])
+        log(child=c.pid)
+    while True:
+        m = read()
+        if m is None:
+            return
+        k, i = m.get("method"), m.get("id")
+        if k == "initialize":
+            if mode == "hang":
+                time.sleep(60)
+            if mode == "version99":
+                out(id=i, result={"protocolVersion": 99})
+            elif mode == "noversion":
+                out(id=i, result={"hello": "world"})
+            elif mode == "signin-init":
+                out(id=i, error={"code": -32000, "message": "please sign in"})
+            else:
+                log(initialize=m["params"])
+                out(id=i, result={"protocolVersion": 1, "agentCapabilities": {
+                    "sessionCapabilities": {"resume": {}} if mode != "no-resume" else {}}})
+        elif k == "session/new":
+            if mode == "signin-session":
+                out(id=i, error={"code": -32000, "message": "Authentication required"})
+            else:
+                log(session_new=m["params"])
+                out(id=i, result={"sessionId": "S1"})
+        elif k == "session/resume":
+            log(resume=m["params"])
+            out(id=i, result={})
+        elif k == "session/prompt":
+            prompt(i, m["params"]["prompt"][0]["text"])
+        elif k == "session/cancel":
+            log(cancel=True)
+        elif i is not None and k:
+            out(id=i, error={"code": -32601, "message": "unknown"})
+        log(got=k)
+
+
+main()

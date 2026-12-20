@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""A stand-in for `opencode`: `--version`, `debug agents` (built from OPENCODE_CONFIG_CONTENT like the real one,
+last rule wins) and a small `acp` server. FAKE_OC_* variables bend it for the failure tests."""
+import json
+import os
+import sys
+import threading
+import time
+
+a = sys.argv[1:]
+E = os.environ.get
+if a[:1] == ["--version"]:
+    print("v9.9.9")
+    sys.exit(0)
+if a[:3] == ["--standalone", "debug", "agents"]:
+    base = [{"action": "*", "resource": "*", "effect": "allow"}, {"action": "read", "resource": "*.env", "effect": "ask"}]
+    agents = [{"name": "build", "mode": "primary", "permissions": base}]
+    cfg = json.loads(E("OPENCODE_CONFIG_CONTENT") or "{}")
+    lp = (cfg.get("agents") or {}).get("agentcorner")
+    if lp:
+        perms = list(base)
+        if E("FAKE_OC_FOLDER_ALLOW"):
+            perms.append({"action": "*", "resource": "*", "effect": "allow"})
+        perms += lp.get("permissions", [])
+        if E("FAKE_OC_TAIL_ALLOW"):
+            perms.append({"action": "*", "resource": "*", "effect": "allow"})
+        agents.append({"name": "agentcorner", "mode": lp.get("mode"), "permissions": perms})
+    print(json.dumps(agents))
+    sys.exit(0)
+if a[:1] != ["acp"]:
+    sys.exit(2)
+
+lock = threading.Lock()
+cv = threading.Condition()
+replies, cancel = {}, threading.Event()
+mode = ["build"]
+model = [E("FAKE_OC_MODEL", "opencode/big-pickle")]
+
+
+def out(**o):
+    with lock:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **o}) + "\n")
+        sys.stdout.flush()
+
+
+def opts():
+    modes = ["build", "plan"] + ([] if E("FAKE_OC_NO_MODE") else ["agentcorner"])
+    return [{"id": "model", "currentValue": model[0], "options": []},
+            {"id": "mode", "currentValue": mode[0], "options": [{"value": v} for v in modes]}]
+
+
+def update(**u):
+    out(method="session/update", params={"sessionId": "ses_fake1", "update": u})
+
+
+def log(x):
+    if E("FAKE_OC_LOG"):
+        open(E("FAKE_OC_LOG"), "a").write(json.dumps(x) + "\n")
+
+
+def prompt(rid, text):
+    t = text.lower()
+    cancel.clear()
+    stop = "end_turn"
+    if "perm" in t:
+        update(sessionUpdate="tool_call", toolCallId="T1", title="write", kind="edit", status="pending")
+        out(id="perm1", method="session/request_permission", params={
+            "sessionId": "ses_fake1", "toolCall": {"toolCallId": "T1", "title": "write", "kind": "edit",
+                                                    "rawInput": ({"command": "echo " + "x" * (5000 if "huge" in t else 3000) + " && END-OF-COMMAND"}
+                                                                 if ("huge" in t or "wide" in t) else {"filePath": "a.txt"})},
+            "options": [{"optionId": "a1", "name": "Always", "kind": "allow_always"},
+                        {"optionId": "o1", "name": "Once", "kind": "allow_once"},
+                        {"optionId": "r1", "name": "Reject", "kind": "reject_once"}] if not E("FAKE_OC_NO_ONCE") else
+                       [{"optionId": "a1", "name": "Always", "kind": "allow_always"}]})
+        with cv:
+            while "perm1" not in replies:
+                cv.wait(0.2)
+            r = replies.pop("perm1")
+        log(r)
+        if r.get("outcome", {}).get("optionId") == "o1":
+            open("a.txt", "w").write("hello")
+            update(sessionUpdate="tool_call_update", toolCallId="T1", status="completed")
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Done."})
+        else:
+            update(sessionUpdate="tool_call_update", toolCallId="T1", status="failed")
+            stop = "cancelled"          # as the real one reports a refused action
+    elif "read" in t:
+        for i in range(2):
+            update(sessionUpdate="tool_call", toolCallId=f"R{i}", title="read", kind="read", status="pending")
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Read them."})
+    elif "long" in t:
+        for i in range(400):
+            if cancel.is_set():
+                stop = "cancelled"
+                break
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": f"{i} "})
+            time.sleep(0.05)
+    else:
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "You said: " + text})
+    out(id=rid, result={"stopReason": stop})
+
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    k, i = m.get("method"), m.get("id")
+    if k is None:
+        with cv:
+            replies[i] = m.get("result") or {}
+            cv.notify_all()
+    elif k == "initialize":
+        out(id=i, result={"protocolVersion": 1, "agentCapabilities": {}})
+    elif k in ("session/new", "session/resume"):
+        if k == "session/resume" and E("FAKE_OC_NO_RESUME"):
+            out(id=i, error={"code": -1, "message": "no such session"})
+        else:
+            out(id=i, result={"sessionId": "ses_fake1", "configOptions": opts()})
+    elif k == "session/set_config_option":
+        p = m["params"]
+        if p.get("configId") == "mode" and not E("FAKE_OC_MODE_STUCK"):
+            mode[0] = p["value"]
+        if p.get("configId") == "model":
+            model[0] = p["value"]
+            if E("FAKE_OC_MODEL_DROPS_MODE"):
+                mode[0] = "build"
+        out(id=i, result={"configOptions": opts()})
+    elif k == "session/prompt":
+        threading.Thread(target=prompt, args=(i, m["params"]["prompt"][0]["text"]), daemon=True).start()
+    elif k == "session/cancel":
+        cancel.set()
+        log({"cancel": True})
+time.sleep(0.2)

@@ -1,0 +1,5 @@
+Recorded Claude Code stdout streams (stream-json), cleaned: ids replaced, thinking signatures,
+usage, settings and skill lists removed, paths shortened to /work. Claude Code 2.1.346.
+perm_*: Write request answered allow / deny / deny with text / never answered.
+ask_*: AskUserQuestion answered (option 2) / refused. stop: interrupt control_request mid-stream.
+resume, fork: --resume <id> [--fork-session]. loose: bypass mode in --settings, manual flag still asks.

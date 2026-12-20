@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude` that speaks the stream-json channel the driver uses. Behaviour is picked by
+words in the message; the shapes follow the recorded streams in tests/fixtures/claude."""
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+
+a = sys.argv[1:]
+if a[:1] == ["--version"]:
+    print("2.1.346 (Claude Code)")
+    sys.exit(0)
+if a[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True}))
+    sys.exit(0)
+arg = lambda f: a[a.index(f) + 1] if f in a else None
+open(os.environ.get("FAKE_CLAUDE_ARGV", os.devnull), "a").write(json.dumps(a) + "\n")
+sid = arg("--resume") or str(uuid.uuid4())
+store = os.path.join(os.environ.get("FAKE_CLAUDE_STATE", "/tmp"), "fake-claude-" + sid)
+earlier = len(open(store).read().splitlines()) if os.path.exists(store) else 0
+lock = threading.Lock()
+waits, interrupted = {}, threading.Event()
+inited = False
+
+
+def out(**o):
+    with lock:
+        sys.stdout.write(json.dumps(o) + "\n")
+        sys.stdout.flush()
+
+
+def settings():
+    mine = json.loads(arg("--settings") or "{}").get("permissions", {})
+    extra = {}
+    if os.environ.get("FAKE_CLAUDE_SETTINGS"):
+        extra = json.load(open(os.environ["FAKE_CLAUDE_SETTINGS"])).get("permissions", {})
+    p = {"ask": [] if os.environ.get("FAKE_CLAUDE_NO_ASK") else mine.get("ask", []) + extra.get("ask", [])}
+    if extra.get("defaultMode") or mine.get("defaultMode"):
+        p["defaultMode"] = extra.get("defaultMode") or mine.get("defaultMode")
+    eff = {"permissions": p}
+    if os.environ.get("FAKE_CLAUDE_USUAL"):
+        eff["agent"] = os.environ["FAKE_CLAUDE_USUAL"]
+    return {"effective": eff, "applied": {"model": "fake-model"}}
+
+
+def mode():
+    m = os.environ.get("FAKE_CLAUDE_MODE") or arg("--permission-mode")
+    return "default" if m == "manual" else m
+
+
+def ask_host(tool, inp, tid):
+    rid = "req_" + uuid.uuid4().hex[:8]
+    ev = threading.Event()
+    waits[rid] = [ev, None]
+    out(type="control_request", request_id=rid, request={
+        "subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": inp,
+        "permission_suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}],
+        "tool_use_id": tid})
+    while not ev.wait(0.05):
+        if interrupted.is_set():
+            return None
+    return waits.pop(rid)[1]
+
+
+def say(text):
+    out(type="stream_event", event={"type": "content_block_delta", "index": 0,
+                                    "delta": {"type": "text_delta", "text": text}}, parent_tool_use_id=None)
+    out(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+
+
+def tool_use(name, inp):
+    tid = "toolu_" + uuid.uuid4().hex[:8]
+    out(type="assistant", message={"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]})
+    return tid
+
+
+def result(**k):
+    out(type="result", session_id=sid, is_error=False, terminal_reason="completed", subtype="success", **k)
+
+
+tasks = {}
+
+
+def tasks_changed():
+    out(type="system", subtype="background_tasks_changed",
+        tasks=[{"task_id": k, "task_type": "local_bash", "description": "wait"} for k in tasks])
+
+
+def end_task(k, status):
+    tid = tasks.pop(k, None)
+    if tid is None:
+        return
+    out(type="system", subtype="task_updated", task_id=k, patch={"status": "killed" if status == "stopped" else status})
+    out(type="system", subtype="task_notification", task_id=k, tool_use_id=tid, status=status, summary="wait")
+    tasks_changed()
+    if status != "stopped":             # Claude then begins a turn of its own
+        out(type="system", subtype="init", session_id=sid, cwd=os.getcwd(), permissionMode=mode())
+        time.sleep(0.6)
+        say("The background command ended.")
+        result(result="done")
+
+
+def background(secs):
+    tid, k = tool_use("Bash", {"command": "sleep 60", "run_in_background": True}), "b" + uuid.uuid4().hex[:8]
+    tasks[k] = tid
+    tasks_changed()
+    out(type="system", subtype="task_started", task_id=k, tool_use_id=tid, is_backgrounded=True, task_type="local_bash")
+    out(type="user", message={"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": "Command running in background with ID: " + k, "is_error": False}]})
+    t = threading.Timer(secs, end_task, (k, "completed"))
+    t.daemon = True
+    t.start()
+
+
+def turn(text):
+    global inited
+    interrupted.clear()
+    if not inited:
+        inited = True
+        out(type="system", subtype="init", session_id=sid, cwd=os.getcwd(), permissionMode=mode())
+    open(store, "a").write(text + "\n")
+    if "background" in text:
+        background(1 if "short" in text else 60)
+        if "two" in text:
+            background(60)
+        say("It is running.")
+    elif "perm" in text:
+        big = 5000 if "huge" in text else 3000 if "wide" in text else 0
+        if big:
+            inp = {"command": "echo " + "x" * big + " END-OF-COMMAND"}
+            tid = tool_use("Bash", inp)
+        else:
+            inp = {"file_path": os.path.join(os.getcwd(), "a.txt"), "content": "hello"}
+            tid = tool_use("Write", inp)
+        r = ask_host("Bash" if big else "Write", inp, tid)
+        if r is None:
+            return result(result="stopped")
+        if r.get("behavior") == "allow":
+            if not big:
+                open(inp["file_path"], "w").write(r["updatedInput"]["content"])
+            out(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "ok"}]})
+            say("Done.")
+        else:
+            out(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "denied"}]})
+            say("Not allowed, so I did nothing.")
+    elif "memo" in text:
+        # Two shell commands and a file write, one after another; what the host answered is said back.
+        for tool, inp in (("Bash", {"command": "echo one"}), ("Bash", {"command": "echo two"}),
+                          ("Write", {"file_path": os.path.join(os.getcwd(), "a.txt"), "content": "hi"})):
+            tid = tool_use(tool, inp)
+            r = ask_host(tool, inp, tid)
+            if r is None:
+                return result(result="stopped")
+            say(f"{tool}={r.get('behavior')} keys={sorted(r)}")
+            out(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "ok"}]})
+        result(result="done")
+    elif "sleep" in text or "withdraw" in text:
+        inp = {"command": "sleep 60"}
+        tid = tool_use("Bash", inp)
+        if "withdraw" in text:
+            # Claude itself withdraws the card (the user refused or interrupted there), then the tool fails.
+            rid = "req_" + uuid.uuid4().hex[:8]
+            out(type="control_request", request_id=rid, request={"subtype": "can_use_tool", "tool_name": "Bash",
+                "display_name": "Bash", "input": inp, "permission_suggestions": [], "tool_use_id": tid})
+            time.sleep(0.5)
+            out(type="control_cancel_request", request_id=rid)
+            out(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True,
+                "content": "The user doesn't want to proceed with this tool use. [Request interrupted by user for tool use]"}]})
+            return result(result="stopped")
+        r = ask_host("Bash", inp, tid)
+        if r is None:
+            return result(result="stopped")
+        # Allowed, so it runs until the user presses Stop.
+        interrupted.wait(30)
+        out(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True,
+            "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}]})
+        out(type="result", session_id=sid, is_error=True, terminal_reason="aborted_tools", subtype="error_during_execution")
+    elif "question" in text:
+        inp = {"questions": [{"question": "Which colour?", "header": "Colour", "multiSelect": False,
+                              "options": [{"label": "Red", "description": "Warm"}, {"label": "Green", "description": "Cool"}]}]}
+        tid = tool_use("AskUserQuestion", inp)
+        r = ask_host("AskUserQuestion", inp, tid)
+        if r is None:
+            return result(result="stopped")
+        ans = (r.get("updatedInput") or {}).get("answers")
+        say("You chose %s." % list(ans.values())[0] if ans else "No answer.")
+    elif "long" in text:
+        for i in range(400):
+            if interrupted.is_set():
+                out(type="result", session_id=sid, is_error=True, terminal_reason="aborted_streaming", subtype="error_during_execution")
+                return
+            say(str(i) + " ")
+            time.sleep(0.02)
+    else:
+        say("You said: %s%s" % (text, " (earlier %d)" % earlier if earlier else ""))
+    result(result="done")
+
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    t = m.get("type")
+    if t == "user":
+        c = m["message"]["content"]
+        threading.Thread(target=turn, args=(c if isinstance(c, str) else c[0]["text"],), daemon=True).start()
+    elif t == "control_request":
+        sub, rid = m["request"]["subtype"], m["request_id"]
+        if sub == "initialize":
+            body = {"current_permission_mode": mode(), "claude_code_version": "2.1.346",
+                    "agents": [{"name": n} for n in os.environ.get("FAKE_CLAUDE_AGENTS", "claude,Explore").split(",")]}
+        elif sub == "get_settings":
+            body = settings()
+        else:
+            body = {}
+            if sub == "interrupt":
+                interrupted.set()
+            elif sub == "stop_task":
+                end_task(m["request"]["task_id"], "stopped")
+        out(type="control_response", response={"subtype": "success", "request_id": rid, "response": body})
+    elif t == "control_response":
+        r = m["response"]
+        w = waits.get(r.get("request_id"))
+        if w:
+            w[1] = r.get("response")
+            w[0].set()

@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Pi driver. Runs `pi --mode rpc` with our approval gate and speaks the neutral driver contract.
+
+It will not say `asks: true` until Pi has reported that the gate extension loaded. Without that
+the service shows a setup problem and sends nothing."""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import localmodel  # noqa: E402
+from askdetail import cut  # noqa: E402
+from prompt import prompt_text  # noqa: E402
+
+GATE = os.path.join(HERE, "pi-gate.ts")
+GATE_LINE = "agentcorner-gate:1"
+FREE = {"read", "ls", "grep", "find"}            # the gate lets these through without asking
+GATE_WAIT = float(os.environ.get("AGENTCORNER_GATE_WAIT", "25"))   # only how long to wait for Pi to confirm
+
+WHY = {
+    "model_stopped": "The model on this computer isn't running.",
+    "model_loading": "The model is still loading. Try again in a moment.",
+    "model_none": "No model is chosen for Pi yet. Open pi in a terminal, run /model and press Ctrl+S on one, then send again.",
+}
+
+
+def out(**o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+def run(argv, timeout=6):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def pi_dir():
+    return os.environ.get("PI_CODING_AGENT_DIR") or os.path.expanduser("~/.pi/agent")
+
+
+def omarchy_model():
+    """Omarchy's own local model, started with `omarchy models use`. Returns a model dict."""
+    if not shutil.which("omarchy-models"):
+        return None
+    rc, txt = run(["omarchy-models", "status", "--json"])
+    try:
+        st = json.loads(txt) if rc == 0 else {}
+    except ValueError:
+        st = {}
+    models = st.get("models") if isinstance(st, dict) else None
+    if not models:
+        return None
+    recipe = st.get("last") if st.get("last") in models else sorted(models)[0]
+    m = models[recipe] or {}
+    unit, sub = str(m.get("unit", "")), str(m.get("sub_state", ""))
+    state = "ready" if (unit == "active" and sub == "running") else "loading" if unit == "activating" else "stopped"
+    d = {"name": recipe, "local": True, "state": state, "provider": None, "model": None, "ext": None}
+    if state == "ready":
+        rc, txt = run(["omarchy-models", "overlay", "pi", recipe])
+        lines = [l for l in txt.splitlines() if l.strip()] if rc == 0 else []
+        if len(lines) != 3:
+            d["state"] = "stopped"
+        else:
+            d["ext"], d["provider"], d["model"] = lines
+            d["name"] = lines[2]
+            # a model on a paired machine is not on this computer
+            d["local"] = d["provider"] == "omarchy-local"
+    return d
+
+
+def pi_model():
+    """The model Pi would use on its own: the user's settings, else Omarchy's local model."""
+    s = read_json(os.path.join(pi_dir(), "settings.json"))
+    prov, mid = s.get("defaultProvider"), s.get("defaultModel")
+    if isinstance(prov, str) and isinstance(mid, str) and prov and mid and not prov.startswith("omarchy-local"):
+        prv = (read_json(os.path.join(pi_dir(), "models.json")).get("providers") or {}).get(prov) or {}
+        url = prv.get("baseUrl") if isinstance(prv, dict) else None
+        if isinstance(url, str) and url:
+            return {"name": mid, "local": localmodel.is_local(url), "state": localmodel.server_state(url),
+                    "provider": prov, "model": mid, "ext": None}
+        return {"name": mid, "local": False, "state": "ready", "provider": prov, "model": mid, "ext": None}
+    d = omarchy_model()
+    if d:
+        return d
+    return {"name": "", "local": "unknown", "state": "none", "provider": None, "model": None, "ext": None}
+
+
+def probe():
+    exe = shutil.which("pi")
+    o = {"kind": "pi", "label": "Pi", "installed": bool(exe), "signed_in": "unknown", "version": None,
+         "supported": bool(exe), "note": "", "asks": False, "asks_note": "", "sign_in": None, "model": None}
+    if not exe:
+        o["asks_note"] = "Pi is not installed."
+        return o
+    rc, txt = run(["pi", "--version"], 5)
+    if rc == 0 and txt.strip():
+        o["version"] = txt.strip().split()[-1][:40]
+    if not os.path.isfile(GATE):
+        o["asks_note"] = "The approval check for Pi is missing, so Pi would not ask first."
+        return o
+    o["asks"] = True
+    o["asks_note"] = "Asks before changing files or running commands."
+    m = pi_model()
+    o["model"] = {"name": m["name"], "local": m["local"], "state": m["state"]}
+    if m["local"] is True:
+        o["signed_in"] = "not_needed"
+    else:
+        o["sign_in"] = ["pi"]
+    return o
+
+
+def describe(tool, args):
+    """(while running, when done) for a step row."""
+    a = args if isinstance(args, dict) else {}
+    path = str(a.get("path") or a.get("file_path") or "")
+    base = os.path.basename(path.rstrip("/")) or "a file"
+    if tool in ("write", "edit"):
+        return f"Change {base}", f"Changed {base}"
+    if tool == "bash":
+        c = cut(a.get("command"), 80) or "a command"
+        return f"Run {c}", f"Ran {c}"
+    if tool in ("web_fetch", "web_search", "fetch"):
+        host = cut(a.get("url") or a.get("query") or "the web", 60)
+        return f"Look up {host}", f"Looked up {host}"
+    t = str(tool)[:40] or "a tool"
+    return t, t
+
+
+class Pi:
+    def __init__(self):
+        self.proc = None
+        self.reader = None
+        self.gate = asyncio.Event()
+        self.spawned_with = None
+        self.work_dir = os.getcwd()
+        self.state_dir = ""
+        self.session = None
+        self.seq = 0
+        self.turn = None               # {"id", "n"}
+        self.turns = 0
+        self.asks = {}                 # ui request id -> tool call id
+        self.denied = set()
+        self.known = {}                # tool call id -> (running text, done text)
+        self.reads = 0
+        self.rpc_wait = {}
+        self.closing = False
+        self.restarting = False
+
+    # --- starting Pi ---
+    async def spawn(self, m, resume):
+        cmd = ["pi", "--mode", "rpc", "--no-approve", "-e", GATE]
+        if m.get("ext"):
+            cmd += ["-e", m["ext"]]
+        if m.get("provider") and m.get("model"):
+            cmd += ["--provider", m["provider"], "--model", m["model"]]
+        sd = os.path.join(self.state_dir, "sessions")
+        os.makedirs(sd, mode=0o700, exist_ok=True)
+        cmd += ["--session-dir", sd]
+        if resume and os.path.isfile(resume):
+            cmd += ["--session", resume]
+        self.gate = asyncio.Event()
+        self.spawned_with = (m.get("provider"), m.get("model"), m.get("ext"))
+        self.proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, cwd=self.work_dir, limit=64 << 20)
+        self.reader = asyncio.create_task(self.read_pi(self.proc))
+        try:
+            await asyncio.wait_for(self.gate.wait(), GATE_WAIT)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def stop_pi(self):
+        p, self.proc = self.proc, None
+        if not p:
+            return
+        self.restarting = True
+        try:
+            p.stdin.close()
+            await asyncio.wait_for(p.wait(), 3)
+        except (asyncio.TimeoutError, OSError):
+            for fn in (p.terminate, p.kill):
+                try:
+                    fn()
+                    await asyncio.wait_for(p.wait(), 2)
+                    break
+                except (ProcessLookupError, asyncio.TimeoutError):
+                    pass
+        self.restarting = False
+
+    def send_pi(self, o):
+        try:
+            self.proc.stdin.write((json.dumps(o) + "\n").encode())
+        except (AttributeError, OSError):
+            pass
+
+    async def rpc(self, cmd, timeout=10):
+        self.seq += 1
+        rid = f"r{self.seq}"
+        fut = asyncio.get_running_loop().create_future()
+        self.rpc_wait[rid] = fut
+        self.send_pi({**cmd, "id": rid})
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            return {}
+        finally:
+            self.rpc_wait.pop(rid, None)
+
+    async def learn_session(self):
+        r = await self.rpc({"type": "get_state"})
+        f = (r.get("data") or {}).get("sessionFile")
+        if isinstance(f, str) and f:
+            self.session = f
+            out(type="resume", token=f, open=["pi", "--session", f])
+
+    # --- reading what Pi says ---
+    async def read_pi(self, proc):
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                self.on_event(e)
+        if proc is self.proc and not self.closing and not self.restarting:
+            out(type="state", state="offline", detail="Pi stopped")
+            os._exit(2)
+
+    def step(self, sid, text, state):
+        out(type="step", id=sid, text=text, state=state)
+
+    def on_event(self, e):
+        t = e.get("type")
+        if t == "response":
+            fut = self.rpc_wait.get(e.get("id"))
+            if fut and not fut.done():
+                fut.set_result(e)
+            elif e.get("command") == "prompt" and self.turn and not e.get("success"):
+                self.fail_turn(str(e.get("error") or "Pi did not take the message"))
+        elif t == "extension_ui_request":
+            self.on_ui(e)
+        elif t == "tool_execution_start":
+            tid, tool = e.get("toolCallId"), e.get("toolName")
+            if tool in FREE:
+                self.reads += 1
+                self.step(f"reads{self.turns}", f"Read {self.reads} file" + ("" if self.reads == 1 else "s"), "done")
+            elif tid not in self.known and tid not in self.denied:
+                self.known[tid] = describe(tool, e.get("args"))
+                self.step(tid, self.known[tid][0], "running")
+        elif t == "tool_execution_end":
+            tid = e.get("toolCallId")
+            if tid in self.known and tid not in self.denied:
+                self.step(tid, self.known[tid][1] if not e.get("isError") else self.known[tid][0],
+                          "failed" if e.get("isError") else "done")
+        elif t == "message_update":
+            ev = e.get("assistantMessageEvent") or {}
+            if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
+                out(type="delta", id=f"d{self.turns}", text=ev["delta"])
+        elif t == "message_end":
+            self.on_message(e.get("message") or {})
+        elif t == "agent_settled":
+            self.settle()
+
+    def on_message(self, m):
+        if m.get("role") != "assistant":
+            return
+        c = m.get("content")
+        text = c if isinstance(c, str) else "".join(
+            b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
+        if not text.strip() and m.get("stopReason") == "error":
+            text = "The model stopped with an error: " + str(m.get("errorMessage") or "unknown")[:200]
+        if text.strip():
+            self.seq += 1
+            out(type="message", id=f"{int(time.time())}-{self.seq}", **{"from": "agent"}, text=text,
+                files=[], at=time.time(), origin="agent")
+
+    def settle(self):
+        self.turn = None
+        self.reads = 0
+        out(type="state", state="ready", detail="")
+
+    def fail_turn(self, why):
+        t, self.turn = self.turn, None
+        if t:
+            out(type="failed", id=t["id"], reason=why[:200], retry=False)
+        out(type="state", state="ready", detail="")
+
+    def on_ui(self, e):
+        m, rid = e.get("method"), e.get("id")
+        if m == "notify":
+            if e.get("message") == GATE_LINE:
+                self.gate.set()
+        elif m == "confirm":
+            title = str(e.get("title") or "")
+            tool, _, rest = title.partition("\t")
+            tid, _, label = rest.partition("\t")
+            tid = tid or rid
+            self.asks[rid] = tid
+            if tid not in self.known:
+                self.known[tid] = describe(tool, {"command": e.get("message"), "path": label})
+                self.step(tid, self.known[tid][0], "running")
+            out(type="state", state="needs_you", detail="permission")
+            out(type="ask", ask_id=rid, kind="permission", title=self.known[tid][0],
+                detail=str(e.get("message") or ""), options=[], free_text=True, answerable=True)
+        elif m in ("select", "input", "editor"):
+            # Nothing but the gate may ask us anything; any other question is a no.
+            self.send_pi({"type": "extension_ui_response", "id": rid, "cancelled": True})
+
+    # --- messages from the service ---
+    def answer(self, m):
+        rid = m.get("ask_id")
+        tid = self.asks.pop(rid, None)
+        if tid is None:
+            return
+        yes = m.get("choice") == "allow" and not m.get("cancelled")
+        if yes:
+            self.send_pi({"type": "extension_ui_response", "id": rid, "confirmed": True})
+        else:
+            self.denied.add(tid)
+            self.send_pi({"type": "extension_ui_response", "id": rid, "confirmed": False})
+            self.step(tid, self.known.get(tid, ("Action", ""))[0], "denied")
+        if not self.asks:
+            out(type="state", state="working", detail="")
+
+    async def send(self, m):
+        mid = m["id"]
+        if self.turn:
+            out(type="failed", id=mid, reason="Pi is busy", retry=True)
+            return
+        mdl = await asyncio.to_thread(pi_model)
+        if mdl["state"] != "ready":
+            return self.refuse(mid, mdl["state"])
+        if (mdl.get("provider"), mdl.get("model"), mdl.get("ext")) != self.spawned_with:
+            await self.stop_pi()
+            if not await self.spawn(mdl, self.session):
+                out(type="failed", id=mid, reason="Pi did not start with its approval check", retry=False)
+                out(type="state", state="setup", detail="The approval check did not load")
+                return
+        self.turns += 1
+        self.turn = {"id": mid}
+        r = await self.rpc({"type": "prompt", "message": prompt_text(m)}, 30)
+        if not r.get("success"):
+            return self.fail_turn(str(r.get("error") or "Pi did not take the message"))
+        out(type="accepted", id=mid)
+        if (r.get("data") or {}).get("disposition") == "handled":
+            self.settle()
+        else:
+            out(type="state", state="working", detail="")
+
+    def refuse(self, mid, why):
+        key = {"stopped": "model_stopped", "loading": "model_loading"}.get(why, "model_none")
+        out(type="state", state="setup", reason=key, detail=WHY[key])
+        out(type="failed", id=mid, reason=WHY[key], retry=False)
+
+    async def hello(self, m):
+        self.state_dir = m.get("state_dir") or os.getcwd()
+        self.work_dir = m.get("work_dir") or os.getcwd()
+        if not os.path.isfile(GATE):
+            out(type="hello", proto=1, asks=False, reason="The approval check for Pi is missing", capabilities=[])
+            return
+        mdl = await asyncio.to_thread(pi_model)
+        ok = False
+        if shutil.which("pi"):
+            use = mdl if mdl["state"] == "ready" else {}
+            ok = await self.spawn(use, m.get("resume"))
+        if not ok:
+            await self.stop_pi()
+            out(type="hello", proto=1, asks=False, reason="Pi did not confirm its approval check",
+                capabilities=[])
+            return
+        out(type="hello", proto=1, asks=True, model={"name": mdl["name"], "local": mdl["local"]},
+            capabilities=["stream", "steps", "stop", "permissions"])
+        await self.learn_session()
+        if mdl["state"] == "ready":
+            out(type="state", state="ready", detail="")
+        else:
+            key = {"stopped": "model_stopped", "loading": "model_loading"}.get(mdl["state"], "model_none")
+            out(type="state", state="setup", reason=key, detail=WHY[key])
+
+    async def shutdown(self):
+        self.closing = True
+        for rid in list(self.asks):
+            self.send_pi({"type": "extension_ui_response", "id": rid, "cancelled": True})
+        await self.stop_pi()
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    rd = asyncio.StreamReader(limit=4 << 20)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(rd), sys.stdin)
+    d = Pi()
+    tasks = set()
+    while True:
+        try:
+            line = await rd.readline()
+        except (ValueError, asyncio.LimitOverrunError):
+            continue
+        if not line:
+            break
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        k = m.get("type")
+        if k == "shutdown":
+            break
+        if k == "answer":
+            d.answer(m)
+        elif k == "stop":
+            d.send_pi({"type": "abort"})
+        elif k in ("hello", "send"):
+            t = asyncio.create_task(d.hello(m) if k == "hello" else d.send(m))
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+    await d.shutdown()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "probe":
+        print(json.dumps(probe()))
+    else:
+        asyncio.run(main())

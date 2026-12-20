@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""A stand-in for `omarchy-models`: FAKE_OM is none, loading, stopped or ready."""
+import json
+import os
+import sys
+
+st = os.environ.get("FAKE_OM", "none")
+if sys.argv[1:3] == ["status", "--json"]:
+    m = {} if st == "none" else {"best": {"unit": {"ready": "active", "loading": "activating", "stopped": "inactive"}[st],
+                                         "sub_state": {"ready": "running", "loading": "start", "stopped": "dead"}[st]}}
+    print(json.dumps({"models": m, "last": "best" if m else None}))
+elif sys.argv[1:3] == ["overlay", "pi"]:
+    if st != "ready":
+        print("No local model is running.", file=sys.stderr)
+        sys.exit(1)
+    print(os.environ["FAKE_OM_OVERLAY"])
+    print(os.environ.get("FAKE_OM_PROVIDER", "omarchy-local"))
+    print("fake-model")
+else:
+    sys.exit(2)

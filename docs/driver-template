@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Agent Corner driver for any command that takes a message and prints a reply.
+
+How to use it (the full steps are in own-agent.md):
+  1. Change COMMAND below to the program you want to talk to.
+  2. Save it as ~/.config/agentcorner/drivers/<name> (any name that doesn't start with "acp") and run
+     chmod +x on it. The file name is what the panel lists it under.
+  3. Open the panel, pick it, accept the warning. It is labelled "Not tested" for as long as it is attached.
+
+What it does for every message you send:
+  - runs COMMAND once, with your text as ONE extra argument at the end. No shell is involved, so
+    quotes, $, * and ; in your text are never interpreted;
+  - closes the command's input, so it can't sit waiting for you to type something;
+  - sends whatever the command printed (output and errors together) back as the reply, with colour
+    codes removed;
+  - on Stop, ends the command and everything it started (its whole process group).
+
+What it does NOT do, and you should know about:
+  - It can't ask you before the command changes files or runs programs. It claims no "permissions".
+    The command runs as you, in the folder you chose, and may do anything you could do. Use a
+    command (or its options) that is read-only, or that you trust.
+  - Each message starts fresh. The command remembers nothing between messages unless it has its
+    own option for that (many have one, often called "continue" or "resume"). Put that option in
+    COMMAND if you want it.
+  - Don't use options that answer yes to everything ("--yes", "--yolo", "--dangerously-...",
+    "--auto-approve"). Nothing here can see or limit what such a command then does.
+  - Stop ends the command's process group (SIGTERM, then SIGKILL after about 2 seconds). A program that
+    leaves the group (calls setsid, or starts a daemon) is not stopped by Stop. Nothing here can find it.
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+# The command to run. Each message is added after the last item. Edit this line.
+COMMAND = ["echo", "You said:"]
+
+# Give up on a message after this many seconds (the command and its children are ended).
+TIMEOUT = 600
+# The service cuts replies at 64 KB; stay below that.
+MAX_REPLY = 60000
+
+NAME = os.path.basename(sys.argv[0])
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def out(**o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+def plain(text):
+    return ANSI.sub("", text).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "probe":
+    out(kind=NAME, label=NAME, installed=True, signed_in="unknown", version="", supported=True,
+        asks=False, asks_note="This script can't ask before the command acts.")
+    sys.exit(0)
+
+work_dir = os.getcwd()
+lock = threading.Lock()
+current = None          # the running command, if any
+stopped = False
+n = 0
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def end_group(proc, grace=2.0):
+    # Ends the command and everything in its process group. SIGTERM first, up to `grace` seconds for the
+    # WHOLE group to go (not just the command), then SIGKILL for whatever is left. The command itself is
+    # reaped as we go: a dead but unreaped command still counts as a live group, and its number can't be
+    # handed to a new process while we hold it, so we never signal a stranger.
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        proc.poll()
+        if not group_alive(pgid):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    for _ in range(40):
+        proc.poll()
+        if not group_alive(pgid):
+            return
+        time.sleep(0.05)
+
+
+def turn(mid, text):
+    global current, stopped, n
+    out(type="accepted", id=mid)
+    out(type="state", state="working", detail="")
+    reply = ""
+    try:
+        with lock:
+            stopped = False
+            current = subprocess.Popen(COMMAND + [text], cwd=work_dir, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            proc = current
+        timer = threading.Timer(TIMEOUT, end_group, [proc])
+        timer.start()
+        try:
+            raw, cut = b"", False
+            for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+                if len(raw) < MAX_REPLY * 4:
+                    raw += chunk
+                else:
+                    cut = True      # keep reading so the command isn't left blocked, but drop it
+        finally:
+            timer.cancel()
+        # Wait for the command to finish without reaping it (that keeps its group number ours), then end
+        # anything it left running.
+        try:
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            pass            # Stop already reaped it
+        end_group(proc)
+        reply = plain(raw.decode("utf-8", "replace"))
+        if len(reply) > MAX_REPLY or cut:
+            reply = reply[:MAX_REPLY] + "\n[cut: the reply was too long]"
+    except OSError as e:
+        out(type="failed", id=mid, reason=f"Can't start {COMMAND[0]}: {e.strerror or e}", retry=False)
+    else:
+        n += 1
+        if stopped:
+            reply = (reply + "\n" if reply else "") + "[stopped]"
+        out(type="message", id=f"m{n}", **{"from": "agent"}, text=reply or "(no output)", files=[],
+            origin="agent")
+    finally:
+        with lock:
+            current = None      # after this, Stop has nothing to signal
+        out(type="state", state="ready", detail="")
+
+
+def stop():
+    global stopped
+    with lock:
+        proc = current
+        stopped = True
+    if proc:
+        # Even if the command has already exited: it may have left something running that holds the
+        # reply open, and that is exactly what Stop is for.
+        end_group(proc)
+
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    kind = m.get("type")
+    if kind == "hello":
+        # No "asks": nothing here can check that the command asks before it acts.
+        out(type="hello", proto=1, capabilities=["stop"])
+        out(type="state", state="ready", detail="")
+    elif kind == "send":
+        threading.Thread(target=turn, args=(m["id"], m.get("text", "")), daemon=True).start()
+    elif kind == "stop":
+        stop()
+    elif kind == "shutdown":
+        break
+    # "answer" never arrives: this driver asks nothing.
+stop()      # the service is gone or asked us to finish: don't leave the command behind

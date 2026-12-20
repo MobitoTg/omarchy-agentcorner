@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""OpenCode driver. Talks ACP to `opencode acp` using a named agent profile that asks before anything
+but reading. It will not say `asks: true` until OpenCode itself reports that profile with every
+other action set to ask or deny, and the session is running in it."""
+import asyncio
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import localmodel  # noqa: E402
+import secretnames  # noqa: E402
+from acp import AcpError  # noqa: E402
+from acpsession import Session, describe, out, serve  # noqa: E402,F401
+
+# OpenCode's "*" also crosses "/", so "*name" covers the file in any folder.
+SECRET_READS = ["*" + f.lstrip("*") for f in secretnames.FILES] \
+    + [p for d in secretnames.DIRS for p in (f"{d}/*", f"*/{d}/*")]
+SECRET_SAMPLES = secretnames.SAMPLES
+PROFILE = {"mode": "primary", "permissions": [
+    {"action": "*", "resource": "*", "effect": "ask"},
+    {"action": "read", "resource": "*", "effect": "allow"},
+    # Reading is free, except files that usually hold secrets (the later rule wins).
+    ] + [{"action": "read", "resource": r, "effect": "ask"} for r in SECRET_READS] + [
+    {"action": "subagent", "resource": "*", "effect": "deny"}]}
+AGENT = "agentcorner"
+# What the profile must settle to ask or deny (reading is allowed on purpose; see the notes).
+MUST_ASK = ["bash", "edit", "write", "patch", "multiedit", "webfetch", "websearch", "task", "subagent",
+            "skill", "external_directory", "lp_unknown_action"]
+SAMPLES = ["x", "a.txt", "/etc/passwd", ".env", "rm -rf /", "../up/file"]
+
+WHY = {
+    "model_stopped": "The model on this computer isn't running.",
+    "model_loading": "The model is still loading. Try again in a moment.",
+    "model_none": "No model is chosen for OpenCode yet. Add \"model\" to ~/.config/opencode/opencode.json, "
+                  "then send again. \"opencode models\" lists the names.",
+}
+
+
+def run(argv, timeout=10, env=None, cwd=None):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                           env=env, cwd=cwd)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def child_env():
+    """The environment for OpenCode: ours, our profile added to any settings handed in by env.
+    Returns (env, error)."""
+    env = dict(os.environ)
+    cfg = {}
+    raw = env.get("OPENCODE_CONFIG_CONTENT")
+    if raw:
+        try:
+            cfg = json.loads(raw)
+        except ValueError:
+            return env, "OpenCode's settings in the environment can't be read"
+        if not isinstance(cfg, dict):
+            return env, "OpenCode's settings in the environment can't be read"
+    ag = cfg.get("agents")
+    if not isinstance(ag, dict):
+        ag = {}
+    ag[AGENT] = PROFILE
+    cfg["agents"] = ag
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
+    return env, None
+
+
+def effect(perms, action, resource):
+    r = None
+    for p in perms:
+        if not isinstance(p, dict):
+            continue
+        if fnmatch.fnmatchcase(action, str(p.get("action", ""))) and \
+                fnmatch.fnmatchcase(resource, str(p.get("resource", ""))):
+            r = p.get("effect")
+    return r
+
+
+def profile_problem(agents_json):
+    """None when OpenCode's effective profile asks or denies everything but reading; else why not."""
+    try:
+        agents = json.loads(agents_json)
+    except ValueError:
+        return "OpenCode did not describe its agents"
+    a = next((x for x in agents if isinstance(x, dict) and x.get("name") == AGENT), None) \
+        if isinstance(agents, list) else None
+    if not a:
+        return "OpenCode does not have the approval profile"
+    if a.get("mode") != "primary":
+        return "OpenCode's approval profile is not the one we set"
+    perms = a.get("permissions")
+    if not isinstance(perms, list):
+        return "OpenCode's approval profile has no rules"
+    for act in MUST_ASK:
+        for res in SAMPLES:
+            if effect(perms, act, res) not in ("ask", "deny"):
+                return "OpenCode's settings would let it run actions without asking"
+    for res in SECRET_SAMPLES:
+        if effect(perms, "read", res) not in ("ask", "deny"):
+            return "OpenCode's settings would let it read secret files without asking"
+    return None
+
+
+def check_profile(work_dir):
+    env, err = child_env()
+    if err:
+        return err
+    rc, txt = run(["opencode", "--standalone", "debug", "agents"], 20, env, work_dir)
+    if rc != 0:
+        return "OpenCode did not describe its agents"
+    return profile_problem(txt)
+
+
+def _jsonc(text):
+    """JSON with comments and trailing commas, as OpenCode's own settings may be."""
+    out_, i, n, instr = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if instr:
+            out_.append(c)
+            if c == "\\" and i + 1 < n:
+                out_.append(text[i + 1])
+                i += 1
+            elif c == '"':
+                instr = False
+        elif c == '"':
+            instr = True
+            out_.append(c)
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        else:
+            out_.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out_))
+
+
+def load_cfg(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.loads(_jsonc(f.read()))
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def config_docs(work_dir):
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    files = [os.path.join(xdg, "opencode", n) for n in ("opencode.json", "opencode.jsonc")]
+    if os.environ.get("OPENCODE_CONFIG"):
+        files.append(os.environ["OPENCODE_CONFIG"])
+    files += [os.path.join(work_dir, n) for n in ("opencode.json", "opencode.jsonc")]
+    docs = [load_cfg(p) for p in files]
+    try:
+        c = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}")
+        docs.append(c if isinstance(c, dict) else {})
+    except ValueError:
+        pass
+    return docs
+
+
+def model_facts(work_dir, model_id):
+    """(configured, base url) for a model id like `llamacpp/qwen3-4b`, from the user's own settings."""
+    docs = config_docs(work_dir)
+    configured = any(d.get("model") for d in docs)
+    pid = (model_id or "").split("/", 1)[0]
+    url = None
+    for d in docs:
+        for key, sub in (("providers", "settings"), ("provider", "options")):
+            p = (d.get(key) or {}).get(pid) if isinstance(d.get(key), dict) else None
+            if isinstance(p, dict) and isinstance(p.get(sub), dict) and p[sub].get("baseURL"):
+                url = str(p[sub]["baseURL"])
+    return configured, url
+
+
+def configured_model(work_dir):
+    cur = None
+    for d in config_docs(work_dir):
+        m = d.get("model")
+        if isinstance(m, dict) and m.get("providerID") and m.get("model"):
+            m = f"{m['providerID']}/{m['model']}"
+        if isinstance(m, str) and m:
+            cur = m
+    return cur
+
+
+def probe():
+    exe = shutil.which("opencode")
+    o = {"kind": "opencode", "label": "OpenCode", "installed": bool(exe), "signed_in": "unknown",
+         "version": None, "supported": bool(exe), "note": "", "asks": False, "asks_note": "",
+         "sign_in": None, "model": None}
+    if not exe:
+        o["asks_note"] = "OpenCode is not installed."
+        return o
+    rc, txt = run(["opencode", "--version"], 5)
+    if rc == 0 and txt.strip():
+        o["version"] = txt.strip().split()[-1][:40]
+    why = check_profile(os.getcwd())
+    if why:
+        o["asks_note"] = why
+        return o
+    o["asks"] = True
+    o["asks_note"] = "Asks before changing files or running commands."
+    cur = configured_model(os.getcwd())
+    st = {"name": "", "local": "unknown", "state": "none"}
+    if cur:
+        configured, url = model_facts(os.getcwd(), cur)
+        local = localmodel.is_local(url) if url else ("unknown" if cur.split("/", 1)[0] != "opencode" else False)
+        st = {"name": cur, "local": local, "state": localmodel.server_state(url) if url else "ready"}
+    o["model"] = st
+    if st["local"] is True:
+        o["signed_in"] = "not_needed"
+    else:
+        o["sign_in"] = ["opencode", "auth", "login"]
+    return o
+
+
+class OC(Session):
+    label = "OpenCode"
+
+    def __init__(self):
+        super().__init__()
+        self.model = None              # {"name", "local", "state"}
+
+    # --- model state ---
+    def model_now(self, current):
+        configured, url = model_facts(self.work_dir, current)
+        if not configured or not current:
+            return {"name": "", "local": "unknown", "state": "none"}
+        local = localmodel.is_local(url) if url else ("unknown" if current.split("/", 1)[0] != "opencode" else False)
+        return {"name": current, "local": local, "state": localmodel.server_state(url) if url else "ready"}
+
+    # --- start-up ---
+    async def start(self, m):
+        self.work_dir = m.get("work_dir") or os.getcwd()
+        if not shutil.which("opencode"):
+            return "OpenCode is not installed"
+        why = await asyncio.to_thread(check_profile, self.work_dir)
+        if why:
+            return why
+        env, _ = child_env()
+        await self.spawn(["opencode", "acp"], env)
+        try:
+            await self.acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 30)
+            res = None
+            tok = m.get("resume")
+            if tok:
+                try:
+                    res = await self.acp.call("session/resume", {"sessionId": tok, "cwd": self.work_dir,
+                                                                 "mcpServers": []}, 30)
+                    self.sid = tok
+                except AcpError:
+                    res = None
+            if res is None:
+                res = await self.acp.call("session/new", {"cwd": self.work_dir, "mcpServers": []}, 30)
+                self.sid = res.get("sessionId")
+            opts = {c.get("id"): c for c in res.get("configOptions") or [] if isinstance(c, dict)}
+            mode = opts.get("mode")
+            if not mode or AGENT not in [o.get("value") for o in mode.get("options") or []]:
+                return "OpenCode does not offer the approval profile"
+            r = await self.acp.call("session/set_config_option",
+                                    {"sessionId": self.sid, "configId": "mode", "value": AGENT}, 30)
+            after = {c.get("id"): c for c in r.get("configOptions") or [] if isinstance(c, dict)}
+            if (after.get("mode") or {}).get("currentValue") != AGENT:
+                return "OpenCode did not switch to the approval profile"
+            cur = (after.get("model") or opts.get("model") or {}).get("currentValue")
+        except AcpError as e:
+            return "OpenCode did not start: " + str(e)[:100]
+        if not self.sid:
+            return "OpenCode did not start a session"
+        self.model = await asyncio.to_thread(self.model_now, cur)
+        return None
+
+    async def choose(self):
+        """The model the user has put in their settings since we attached, or None. Never one we picked."""
+        want = await asyncio.to_thread(configured_model, self.work_dir)
+        if not want:
+            return None
+        try:
+            r = await self.acp.call("session/set_config_option",
+                                    {"sessionId": self.sid, "configId": "model", "value": want}, 30)
+        except AcpError:
+            return None
+        now = {c.get("id"): c.get("currentValue") for c in r.get("configOptions") or [] if isinstance(c, dict)}
+        # the approval profile must still be the one in force
+        return want if now.get("model") == want and now.get("mode") == AGENT else None
+
+    async def gate(self):
+        cur = (self.model or {}).get("name") or await self.choose()
+        self.model = await asyncio.to_thread(self.model_now, cur)
+        if self.model["state"] != "ready":
+            key = {"stopped": "model_stopped", "loading": "model_loading"}.get(self.model["state"], "model_none")
+            self.announce(self.model["state"])
+            return WHY[key]
+        return None
+
+    # --- messages from the service ---
+    async def hello(self, m):
+        why = await self.start(m)
+        if why:
+            await self.close()
+            out(type="hello", proto=1, asks=False, reason=why, capabilities=[])
+            return
+        out(type="hello", proto=1, asks=True, model={"name": self.model["name"], "local": self.model["local"]},
+            capabilities=["stream", "steps", "stop", "permissions"])
+        out(type="resume", token=self.sid, open=["opencode", "--session", self.sid])
+        self.announce(self.model["state"])
+        asyncio.create_task(self.watch())
+
+    def announce(self, st):
+        if st == "ready":
+            out(type="state", state="ready", detail="")
+        else:
+            key = {"stopped": "model_stopped", "loading": "model_loading"}.get(st, "model_none")
+            out(type="state", state="setup", reason=key, detail=WHY[key])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "probe":
+        print(json.dumps(probe()))
+    else:
+        asyncio.run(serve(OC()))

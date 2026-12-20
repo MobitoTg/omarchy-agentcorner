@@ -1,0 +1,185 @@
+{
+ "claude": {
+  "settings_files": [
+   ".claude/settings.json",
+   ".claude/settings.local.json"
+  ],
+  "places": [
+   [
+    ".claude/agents",
+    "agents",
+    true
+   ],
+   [
+    ".claude/commands",
+    "rules",
+    true
+   ],
+   [
+    ".claude/skills",
+    "plugins",
+    true
+   ],
+   [
+    ".claude/hooks",
+    "hooks",
+    true,
+    true
+   ],
+   [
+    ".mcp.json",
+    "tools",
+    true,
+    true
+   ],
+   [
+    "CLAUDE.md",
+    "rules",
+    true
+   ],
+   [
+    "CLAUDE.local.md",
+    "rules",
+    true
+   ]
+  ],
+  "parents": [
+   "CLAUDE.md"
+  ],
+  "runs_keys": [
+   "hooks",
+   "apiKeyHelper",
+   "statusLine",
+   "awsAuthRefresh",
+   "awsCredentialExport",
+   "otelHeadersHelper",
+   "mcpServers",
+   "enableAllProjectMcpServers",
+   "enabledMcpjsonServers",
+   "enabledPlugins",
+   "extraKnownMarketplaces"
+  ],
+  "widens_keys": [
+   "permissions",
+   "env",
+   "additionalDirectories",
+   "sandbox"
+  ]
+ },
+ "opencode": {
+  "settings_files": [
+   "opencode.json",
+   "opencode.jsonc",
+   ".opencode/opencode.json",
+   ".opencode/opencode.jsonc"
+  ],
+  "places": [
+   [
+    ".opencode/plugin",
+    "plugins",
+    true,
+    true
+   ],
+   [
+    ".opencode/plugins",
+    "plugins",
+    true,
+    true
+   ],
+   [
+    ".opencode/agent",
+    "agents",
+    true
+   ],
+   [
+    ".opencode/agents",
+    "agents",
+    true
+   ],
+   [
+    ".opencode/command",
+    "rules",
+    true
+   ],
+   [
+    "AGENTS.md",
+    "rules",
+    true
+   ],
+   [
+    "CLAUDE.md",
+    "rules",
+    false
+   ],
+   [
+    ".claude/skills",
+    "plugins",
+    false
+   ]
+  ],
+  "parents": [],
+  "runs_keys": [
+   "mcp",
+   "plugin",
+   "formatter",
+   "lsp",
+   "experimental",
+   "plugins"
+  ],
+  "widens_keys": [
+   "permission",
+   "tools",
+   "agent",
+   "mode",
+   "provider",
+   "permissions",
+   "agents"
+  ]
+ },
+ "pi": {
+  "settings_files": [
+   ".pi/settings.json"
+  ],
+  "places": [
+   [
+    ".pi/extensions",
+    "plugins",
+    true,
+    true
+   ],
+   [
+    ".pi/SYSTEM.md",
+    "rules",
+    true
+   ],
+   [
+    ".pi/APPEND_SYSTEM.md",
+    "rules",
+    true
+   ],
+   [
+    ".pi/prompts",
+    "rules",
+    true
+   ],
+   [
+    "AGENTS.md",
+    "rules",
+    true
+   ],
+   [
+    "CLAUDE.md",
+    "rules",
+    false
+   ]
+  ],
+  "parents": [],
+  "runs_keys": [
+   "extensions",
+   "packages",
+   "npmCommand",
+   "shellPath",
+   "shellCommandPrefix"
+  ]
+ }
+}

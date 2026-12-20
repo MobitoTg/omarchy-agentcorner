@@ -1,0 +1,12 @@
+{
+  "agents": [
+    {"id": "antigravity", "name": "Antigravity", "command": ["agy", "acp"]},
+    {"id": "copilot", "name": "Copilot", "command": ["copilot", "--acp", "--stdio"]},
+    {"id": "gemini", "name": "Gemini CLI", "command": ["gemini", "--acp"]},
+    {"id": "kimi", "name": "Kimi", "command": ["kimi", "acp"]},
+    {"id": "qwen", "name": "Qwen Code", "command": ["qwen", "--acp"]}
+  ],
+  "notes": [
+    {"id": "aider", "name": "Aider", "program": "aider", "note": "Aider needs a small script to work here."}
+  ]
+}

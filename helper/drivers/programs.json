@@ -1,0 +1,8 @@
+{
+  "agents": [
+    {"name": "OpenCode", "programs": ["opencode"], "packages": ["opencode-ai", "opencode"]},
+    {"name": "Pi", "programs": ["pi"], "packages": ["pi-acp", "@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent"]},
+    {"name": "Claude Code", "programs": ["claude"], "packages": ["@anthropic-ai/claude-code", "claude-code-acp", "@zed-industries/claude-code-acp"]}
+  ],
+  "runners": ["npx", "bunx", "pnpm", "uvx"]
+}

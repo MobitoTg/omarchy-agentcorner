@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""General ACP driver: runs the start command the user added, and talks the Agent Client Protocol to it.
+
+Always level `added`: the service decides that from where this file lives, not from anything said here.
+It can't make an agent ask first, so it relays what the agent asks and claims nothing more.
+It offers no file or terminal functions and never calls `authenticate`."""
+import asyncio
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+from acp import AcpError, AcpTimeout  # noqa: E402
+from acpsession import Failed, Session, out, serve  # noqa: E402
+from paths import start_wait  # noqa: E402
+from sanitize import ASK_MAX  # noqa: E402
+from texts import t  # noqa: E402
+
+STEP_KEYS = ("title", "kind", "locations", "content", "rawInput")
+FILE_BODY = {"content", "contents", "text", "newText", "oldText", "newString", "new_string", "oldString",
+             "old_string", "file_text", "fileText", "new_content"}
+FILE_KINDS = ("edit", "delete", "move")
+SHORT_OVER = 200
+QUIET = int(os.environ.get("AGENTCORNER_QUIET_WAIT", "120"))
+STOP_WAIT = int(os.environ.get("AGENTCORNER_STOP_WAIT", "10"))
+
+
+def render(v, shorten, ind=0, key=None):
+    """Every field, as lines. Only file text inside an edit is cut to its size; nothing else ever is."""
+    pad = "  " * ind
+    if isinstance(v, str):
+        if shorten and key in FILE_BODY and len(v) > SHORT_OVER:
+            return [pad + t("any.fileBody", len(v.splitlines()), f"{len(v):,}")]
+        lines = v.split("\n")
+        return [pad + lines[0]] + [pad + "  " + x for x in lines[1:]]
+    if isinstance(v, dict):
+        out_ = []
+        for k in sorted(v):
+            sub = render(v[k], shorten, ind + 1, k)
+            if len(sub) == 1 and not isinstance(v[k], (dict, list)):
+                out_.append(f"{pad}{k}: {sub[0].lstrip()}")
+            else:
+                out_.append(f"{pad}{k}:")
+                out_ += sub
+        return out_
+    if isinstance(v, list):
+        out_ = []
+        for x in v:
+            sub = render(x, shorten, ind + 1, key)
+            out_.append(f"{pad}-" + (" " + sub[0].lstrip() if sub else ""))
+            out_ += sub[1:]
+        return out_
+    return [pad + json.dumps(v, ensure_ascii=False)]
+
+
+class General(Session):
+    def __init__(self):
+        super().__init__()
+        self.label = "The agent"
+        self.steps = {}            # tool call id -> what it said so far
+        self.last = time.monotonic()
+        self.quiet_told = False
+
+    # --- what the agent says about each step, so a request that names only an id can be shown in full ---
+    def remember(self, tid, u):
+        s = self.steps.setdefault(tid, {})
+        for k in STEP_KEYS:
+            if u.get(k) not in (None, "", [], {}):
+                s[k] = u[k]
+        if len(self.steps) > 500:
+            self.steps.pop(next(iter(self.steps)))
+
+    def facts(self, tc, tid):
+        merged = dict(self.steps.get(tid, {}))
+        merged.update({k: v for k, v in tc.items() if k != "toolCallId" and v not in (None, "", [], {})})
+        merged.pop("toolCallId", None)
+        return merged
+
+    def ask_view(self, tc, tid):
+        merged = self.facts(tc, tid)
+        title = self.known[tid]["texts"][0]
+        if not merged:
+            return title, "", t("any.noDetail", self.label)
+        shorten = merged.get("kind") in FILE_KINDS
+        first = [k for k in STEP_KEYS if k in merged]
+        lines = []
+        for k in first + sorted(k for k in merged if k not in first):
+            sub = render({k: merged[k]}, shorten)
+            lines += sub
+        detail = "\n".join(lines)
+        if len(detail) > ASK_MAX:
+            return title, "", t("any.tooLong")
+        return title, detail, None
+
+    def once_only_note(self):
+        return t("any.onceOnly", self.label)
+
+    def on_notify(self, method, p):
+        self.last, self.quiet_told = time.monotonic(), False
+        super().on_notify(method, p)
+
+    async def on_request(self, method, p):
+        self.last, self.quiet_told = time.monotonic(), False
+        return await super().on_request(method, p)
+
+    # --- failures ---
+    def turn_failed(self, e):
+        if self.acp.closed.is_set():
+            return              # the program ended: `lost` says so
+        text = self.sign_in_text(e) if getattr(e, "code", None) == -32000 else t("any.error", self.label, self.own(e))
+        self.step(f"err{self.turns}", text, "failed")
+
+    def lost(self):
+        own = self.own()
+        text = t("any.cutOff", self.label) + (" " + t("any.own", own) if own else "")
+        if self.turn:
+            out(type="failed", id=self.turn, reason=text, retry=False)
+        else:
+            out(type="state", state="offline", detail=text)
+        os._exit(2)
+
+    async def quiet_watch(self):
+        while not self.closing:
+            await asyncio.sleep(1)
+            if (self.turn and not self.asks and not self.quiet_told
+                    and time.monotonic() - self.last > QUIET):
+                self.quiet_told = True
+                out(type="state", state="working", detail=t("any.quiet", self.label))
+
+    def stop(self):
+        if self.acp and self.turn:
+            self.acp.notify("session/cancel", {"sessionId": self.sid})
+            asyncio.create_task(self.stop_timer(self.turn))
+
+    async def stop_timer(self, turn):
+        await asyncio.sleep(STOP_WAIT)
+        if self.turn == turn and not self.closing:
+            out(type="failed", id=turn, reason=t("any.noStop", self.label), retry=False)
+            await self.close()
+            os._exit(2)
+
+    # --- start-up ---
+    async def open_session(self, m, res):
+        wait = start_wait()
+        caps = res.get("agentCapabilities") if isinstance(res.get("agentCapabilities"), dict) else {}
+        sc = caps.get("sessionCapabilities") if isinstance(caps.get("sessionCapabilities"), dict) else {}
+        tok = m.get("resume")
+        try:
+            if tok:
+                ok = False
+                if sc.get("resume") is not None:
+                    try:
+                        await self.acp.call("session/resume", {"sessionId": tok, "cwd": self.work_dir,
+                                                               "mcpServers": []}, wait)
+                        self.sid, ok = tok, True
+                    except AcpError as e:
+                        if e.code == -32000 or isinstance(e, AcpTimeout):
+                            raise
+                if not ok:
+                    self.step("resume", t("any.noResume", self.label), "done")
+            if not self.sid:
+                r = await self.acp.call("session/new", {"cwd": self.work_dir, "mcpServers": []}, wait)
+                self.sid = r.get("sessionId") if isinstance(r.get("sessionId"), str) else None
+        except AcpTimeout:
+            raise Failed(t("any.noAnswer", self.label, wait))
+        except AcpError as e:
+            if self.acp.closed.is_set():
+                raise Failed(t("any.cutOff", self.label))
+            if e.code == -32000:
+                raise Failed(self.sign_in_text(e), "sign_in")
+            raise Failed(t("any.error", self.label, self.own(e)))
+        if not self.sid:
+            raise Failed(t("any.notAcp", self.label))
+
+    async def hello(self, m):
+        self.label = str(m.get("agent") or "The agent")[:60]
+        self.work_dir = m.get("work_dir") or os.getcwd()
+        cmd = m.get("command")
+        try:
+            if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+                raise Failed(t("any.notAcp", self.label))
+            res = await self.greet(cmd, start_wait())
+            await self.open_session(m, res)
+        except Failed as f:
+            if f.reason:
+                out(type="state", state="setup", reason=f.reason, detail=f.text)
+            await self.close()
+            out(type="hello", proto=1, asks=False, reason=f.text, capabilities=[])
+            return
+        out(type="hello", proto=1, asks=False, capabilities=["stream", "steps", "stop", "permissions"])
+        out(type="resume", token=self.sid, open=None)
+        out(type="state", state="ready", detail="")
+        asyncio.create_task(self.watch())
+        asyncio.create_task(self.quiet_watch())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "probe":
+        # Never listed as an agent of its own.
+        print(json.dumps({"kind": "acp", "label": "ACP", "hidden": True, "installed": True, "asks": False}))
+    else:
+        asyncio.run(serve(General()))

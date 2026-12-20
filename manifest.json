@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "mbito.agentcorner",
+  "name": "Agent Corner",
+  "version": "0.1.0",
+  "author": "mbito",
+  "license": "MIT",
+  "description": "Talk to a coding agent from the bar, and answer its questions and permission requests",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Agent Corner",
+    "description": "Chat with an attached agent",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "centerEnd"
+  }
+}

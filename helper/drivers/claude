@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""Claude Code driver. Runs `claude -p` with stream-json both ways and speaks the neutral driver contract.
+
+Permission requests arrive on the stream as `can_use_tool` and are answered by the panel. It will not
+say `asks: true` unless Claude itself reports, before any model call, the manual permission mode, the
+"ask" rules this driver passes, and no saved setting that switches to a mode that skips prompts. The
+settings are only read for those answers; nothing from them is kept or logged. There is no switch in
+this driver that turns approvals off."""
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import chatscope  # noqa: E402
+import secretnames  # noqa: E402
+from askdetail import cut, detail_of  # noqa: E402
+from prompt import prompt_text  # noqa: E402
+from texts import t  # noqa: E402
+
+MIN = (2, 1, 346)
+# Everything that changes files, runs commands, reaches out, or may hold secrets asks. These rules
+# beat the user's saved allow rules and approving hooks (checked with Claude 2.1.346).
+ASK_RULES = ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "mcp__*",
+             ] + [f"Read(**/{f})" for f in secretnames.FILES] + [f"Read(**/{d}/**)" for d in secretnames.DIRS]
+SETTINGS = json.dumps({"permissions": {"ask": ASK_RULES}})
+PROMPT = ("You are shown in a small plain-text panel. Keep replies short and use plain text, "
+          "without markdown tables.")
+OK_MODES = {None, "default", "manual"}
+FREE = {"Read", "Glob", "Grep", "LS"}
+DONE = {"Bash": "Ran", "Write": "Wrote", "Edit": "Edited", "NotebookEdit": "Edited"}
+PLAIN = "claude"                # Claude Code's own name for itself with no agent of the user's on top
+NAME_OK = re.compile(r"\w[\w:. -]{0,79}")
+WAIT = float(os.environ.get("AGENTCORNER_CLAUDE_WAIT", "25"))   # only how long to wait for Claude's replies
+
+
+def out(**o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+def command(resume=None, profile=None):
+    """The start command. AGENTCORNER_CLAUDE_SOURCES can only narrow which saved settings load; it is
+    for tests and never loosens an ask rule, which comes last through --settings."""
+    c = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+         "--include-partial-messages", "--permission-mode", "manual", "--permission-prompts", "host",
+         "--permission-prompt-tool", "stdio", "--append-system-prompt", PROMPT, "--settings", SETTINGS]
+    src = os.environ.get("AGENTCORNER_CLAUDE_SOURCES", "")
+    if src and set(src.split(",")) <= {"user", "project", "local"}:
+        c += ["--setting-sources", src]
+    if profile:
+        c += ["--agent", profile]      # beats the "agent" in the user's settings
+    if resume:
+        c += ["--resume", resume]
+    return c
+
+
+def listed(init):
+    """The agent names Claude says it can start as."""
+    rows = init.get("agents") if isinstance(init, dict) else None
+    return {a["name"] for a in rows or [] if isinstance(a, dict) and isinstance(a.get("name"), str)
+            and NAME_OK.fullmatch(a["name"])}
+
+
+def own_names():
+    """Names in the user's own agents folder. Claude's list mixes these with its built-in ones."""
+    top = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "agents")
+    found = set()
+    for d, _, names in os.walk(top):
+        for n in [n for n in names if n.endswith(".md")][:200]:
+            try:
+                with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
+                    head = f.read(4000)
+            except OSError:
+                continue
+            m = re.match(r"---\s*\n(?:.*\n)*?name:[ \t]*(.+)", head.split("\n---", 1)[0])
+            if m:
+                found.add(m.group(1).strip().strip("\"'"))
+    return found
+
+
+def profiles(init, settings):
+    """What the user can choose between: plain Claude and their own agents. Empty when there is no choice."""
+    have = listed(init)
+    usual = ((settings or {}).get("effective") or {}).get("agent")
+    usual = usual if isinstance(usual, str) and usual in have else PLAIN
+    own = (own_names() | {usual}) & have - {PLAIN}
+    if PLAIN not in have or not own:
+        return []
+    return [{"id": n, "plain": n == PLAIN, "usual": n == usual} for n in [PLAIN] + sorted(own, key=lambda n: (n != usual, n.lower()))]
+
+
+def judge(init, settings):
+    """(ok, why) from Claude's own answers to `initialize` and `get_settings`. Fails closed."""
+    if not isinstance(init, dict) or not isinstance(settings, dict):
+        return False, "Claude Code did not report its permission settings"
+    if init.get("current_permission_mode") != "default":
+        return False, "Claude Code is not in the mode that asks before it acts"
+    perms = (settings.get("effective") or {}).get("permissions") or {}
+    if perms.get("defaultMode") not in OK_MODES:
+        return False, "Your Claude Code settings skip permission prompts, so this panel will not use it"
+    if not set(ASK_RULES) <= set(perms.get("ask") or []):
+        return False, "Claude Code did not load the rules that make it ask"
+    return True, ""
+
+
+async def startup_check(ctl):
+    """Run the two no-cost checks on a started process; returns (ok, why, model name, init, settings)."""
+    init = await ctl("initialize")
+    st = await ctl("get_settings") if init else None
+    ok, why = judge(init, st)
+    model = ((st or {}).get("applied") or {}).get("model") if isinstance(st, dict) else None
+    return ok, why, model if isinstance(model, str) else "", init, st
+
+
+def probe():
+    out_ = {"kind": "claude", "label": "Claude Code", "installed": False, "signed_in": "unknown",
+            "version": None, "supported": "unknown", "note": "", "asks": "unknown",
+            "sign_in": ["claude", "auth", "login"], "model": None, "profiles": []}
+    exe = shutil.which("claude")
+    if not exe:
+        return out_
+    out_["installed"] = True
+    try:
+        v = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+        if m:
+            out_["version"] = ".".join(m.groups())
+            out_["supported"] = tuple(map(int, m.groups())) >= MIN
+            if not out_["supported"]:
+                out_["note"] = "needs %d.%d.%d or newer" % MIN
+        # Only the yes/no is read; the rest of the output, including the account, is dropped.
+        a = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=8)
+        out_["signed_in"] = bool(json.loads(a.stdout).get("loggedIn"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    global WAIT
+    WAIT = min(WAIT, 8)
+    if out_["supported"] is True:
+        ok, why, model, out_["profiles"] = asyncio.run(probe_asks())
+        out_["asks"] = bool(ok)
+        if not ok:
+            out_["asks_note"] = why or "Could not check that Claude Code asks first"
+        else:
+            if model:
+                out_["model"] = {"name": model, "local": False, "state": "unknown"}
+    return out_
+
+
+async def probe_asks():
+    """Starts Claude for the two no-cost checks only; no message is sent."""
+    d = Claude()
+    d.probing = True
+    try:
+        ok = await d.spawn(None)
+        return (ok, d.why, d.model_name, d.profiles if ok else [])
+    finally:
+        await d.stop_proc()
+
+
+# What Claude Code puts in a tool result when the user interrupted it.
+USER_STOP = "Request interrupted by user"
+
+
+def result_text(b):
+    c = b.get("content")
+    if isinstance(c, list):
+        c = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
+    return c if isinstance(c, str) else ""
+
+
+class Claude:
+    def __init__(self):
+        self.proc = None
+        self.reader = None
+        self.work_dir = os.getcwd()
+        self.session = None
+        self.profile = None            # which of the user's agents to start as; None leaves it to Claude
+        self.profiles = []
+        self.seq = 0
+        self.turn = None               # {"id"}
+        self.turns = 0
+        self.reads = 0
+        self.asks = {}                 # ask id -> pending request
+        self.denied = set()
+        self.chat_ok = set()           # what the user allowed for this chat (chatscope); memory only, gone with the driver
+        self.known = {}                # tool use id -> (running text, done text)
+        self.own = False               # a turn Claude began itself, after background work ended
+        self.held = None               # a message that came during such a turn
+        self.tasks = {}                # task id -> tool use id
+        self.bg = set()                # ids of the tasks still running in the background
+        self.ended = set()             # background tasks whose row is settled
+        self.ctl_wait = {}
+        self.closing = False
+        self.probing = False
+        self.why = ""
+        self.model_name = ""
+
+    # --- the process ---
+    async def spawn(self, resume):
+        if not shutil.which("claude"):
+            self.why = "Claude Code is not installed"
+            return False
+        self.proc = await asyncio.create_subprocess_exec(
+            *command(resume, self.profile), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, cwd=self.work_dir, limit=64 << 20)
+        self.reader = asyncio.create_task(self.read_cc(self.proc))
+        ok, why, model, init, st = await startup_check(self.ctl)
+        if ok and self.probing:
+            self.profiles = profiles(init, st)
+        if ok and self.profile and self.profile not in listed(init):
+            # Claude takes a name it doesn't know without a word and starts as the usual agent instead.
+            ok, why = False, f"Claude Code has no agent called {self.profile} any more. Detach and choose again"
+        self.why, self.model_name = why, model
+        if not ok:
+            self.why = why or "Claude Code did not start"
+        return ok
+
+    async def stop_proc(self):
+        p, self.proc = self.proc, None
+        if not p:
+            return
+        try:
+            p.stdin.close()
+            await asyncio.wait_for(p.wait(), 3)
+        except (asyncio.TimeoutError, OSError):
+            for fn in (p.terminate, p.kill):
+                try:
+                    fn()
+                    await asyncio.wait_for(p.wait(), 2)
+                    break
+                except (ProcessLookupError, asyncio.TimeoutError):
+                    pass
+
+    def write(self, o):
+        try:
+            self.proc.stdin.write((json.dumps(o) + "\n").encode())
+        except (AttributeError, OSError):
+            pass
+
+    async def ctl(self, subtype, **extra):
+        self.seq += 1
+        rid = f"lp{self.seq}"
+        fut = asyncio.get_running_loop().create_future()
+        self.ctl_wait[rid] = fut
+        self.write({"type": "control_request", "request_id": rid, "request": {"subtype": subtype, **extra}})
+        try:
+            return await asyncio.wait_for(fut, WAIT)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.ctl_wait.pop(rid, None)
+
+    # --- reading what Claude says ---
+    async def read_cc(self, proc):
+        while True:
+            try:
+                line = await proc.stdout.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                continue
+            if not line:
+                break
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                self.on_event(e)
+        for fut in self.ctl_wait.values():
+            if not fut.done():
+                fut.set_result(None)
+        if proc is self.proc and not self.closing and not self.probing:
+            out(type="state", state="offline", detail="Claude Code stopped")
+            os._exit(2)
+
+    def step(self, sid, text, state):
+        out(type="step", id=sid, text=text, state=state)
+
+    def on_event(self, e):
+        t = e.get("type")
+        if t == "control_response":
+            r = e.get("response") or {}
+            fut = self.ctl_wait.get(r.get("request_id"))
+            if fut and not fut.done():
+                fut.set_result(r.get("response") if r.get("subtype") == "success" else None)
+        elif t == "control_request":
+            r = e.get("request") or {}
+            if r.get("subtype") == "can_use_tool":
+                self.on_permission(e.get("request_id"), r)
+            else:
+                # Anything else Claude asks of its host is a no.
+                self.write({"type": "control_response", "response": {
+                    "subtype": "error", "request_id": e.get("request_id"), "error": "not supported"}})
+        elif t == "control_cancel_request":
+            for aid, a in list(self.asks.items()):
+                if a["rid"] == e.get("request_id"):
+                    self.asks.pop(aid)
+                    out(type="ask_closed", ask_id=aid)
+                    if a.get("tid"):
+                        # Claude withdrew it itself (the user refused or interrupted at the card): not a failure.
+                        self.denied.add(a["tid"])
+                        self.step(a["tid"], self.known.get(a["tid"], ("Action", ""))[0], "denied")
+        elif t == "system" and e.get("subtype") == "init":
+            self.on_init(e)
+        elif t == "system":
+            self.on_task(e)
+        elif t == "stream_event":
+            ev = e.get("event") or {}
+            d = ev.get("delta") or {}
+            if ev.get("type") == "content_block_delta" and d.get("type") == "text_delta" and e.get("parent_tool_use_id") is None:
+                out(type="delta", id=f"d{self.turns}", text=d.get("text", ""))
+        elif t == "assistant":
+            self.on_assistant(e.get("message") or {})
+        elif t == "user":
+            self.on_user(e.get("message") or {})
+        elif t == "result":
+            self.on_result(e)
+
+    def on_init(self, e):
+        # The mode is checked again on every turn: if it is ever not the asking one, nothing more runs.
+        if e.get("permissionMode") != "default":
+            out(type="state", state="setup", detail="Claude Code is not in the mode that asks before it acts")
+            self.closing = True
+            os._exit(3)
+        sid = e.get("session_id")
+        if isinstance(sid, str) and sid and sid != self.session:
+            self.session = sid
+            out(type="resume", token=sid, open=["claude"] + (["--agent", self.profile] if self.profile else []) + ["--resume", sid])
+        if self.turns and not self.turn and not self.own:
+            self.own = True
+            self.turns += 1
+            out(type="state", state="working", detail="")
+
+    # --- background work: it goes on after the turn that started it ---
+    def on_task(self, e):
+        k, task = e.get("subtype"), e.get("task_id")
+        now = set(self.bg)
+        if k == "task_started":
+            self.tasks[task] = e.get("tool_use_id")
+            if e.get("is_backgrounded"):
+                now.add(task)
+        elif k == "background_tasks_changed":
+            now = {t.get("task_id") for t in e.get("tasks") or [] if isinstance(t, dict)}
+        elif k == "task_notification":
+            if task in self.bg:
+                self.end_task(task, e.get("status"))
+            now.discard(task)
+        else:
+            return
+        now -= self.ended
+        for gone in self.bg - now:
+            self.end_task(gone, "completed")
+        if len(now) != len(self.bg):
+            out(type="background", count=len(now))
+        self.bg = now
+
+    def end_task(self, task, status):
+        if task in self.ended:
+            return
+        self.ended.add(task)
+        tid = self.tasks.get(task)
+        if tid not in self.known:
+            return
+        run, done = self.known[tid]
+        if status == "completed":
+            self.step(tid, done, "done")
+        elif status in ("stopped", "killed"):
+            self.step(tid, "Stopped: " + run.split(" ", 1)[-1], "done")
+        else:
+            self.step(tid, run, "failed")
+
+    def on_assistant(self, m):
+        if m.get("role") != "assistant":
+            return
+        text = ""
+        for b in m.get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                text += b.get("text", "")
+            elif b.get("type") == "tool_use":
+                self.on_tool(b)
+        if text.strip():
+            self.seq += 1
+            out(type="message", id=f"{int(time.time())}-{self.seq}", **{"from": "agent"}, text=text,
+                files=[], at=time.time(), origin="agent")
+
+    def on_tool(self, b):
+        tool, tid, inp = b.get("name"), b.get("id"), b.get("input") or {}
+        if tool in FREE:
+            self.reads += 1
+            self.step(f"reads{self.turns}", f"Read {self.reads} item" + ("" if self.reads == 1 else "s"), "done")
+        elif tool == "AskUserQuestion":
+            return
+        elif tid not in self.known:
+            self.known[tid] = describe(tool, inp)
+            self.step(tid, self.known[tid][0], "running")
+
+    def on_user(self, m):
+        c = m.get("content")
+        for b in c if isinstance(c, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                tid = b.get("tool_use_id")
+                if tid in self.denied or tid not in self.known:
+                    continue
+                if tid in [self.tasks.get(t) for t in self.bg | self.ended]:
+                    continue            # "started in the background" is not "done"; on_task settles it
+                if b.get("is_error") and USER_STOP in result_text(b):
+                    # The user stopped it (or refused it): "Stopped", as for a background task, not "failed".
+                    self.step(tid, "Stopped: " + self.known[tid][0].split(" ", 1)[-1], "done")
+                    continue
+                self.step(tid, self.known[tid][0] if b.get("is_error") else self.known[tid][1],
+                          "failed" if b.get("is_error") else "done")
+
+    def on_result(self, e):
+        own, self.own = self.own, False
+        self.turn = None
+        self.reads = 0
+        if e.get("is_error") and e.get("terminal_reason") not in ("aborted_streaming", "aborted_tools"):
+            why = str(e.get("result") or "; ".join(map(str, e.get("errors") or [])) or "it stopped with an error")
+            self.seq += 1
+            out(type="message", id=f"{int(time.time())}-{self.seq}", **{"from": "agent"},
+                text="Claude Code stopped: " + why[:300], files=[], at=time.time(), origin="agent")
+        if own and self.held:
+            m, self.held = self.held, None
+            self.begin(m)
+            return
+        out(type="state", state="ready", detail="")
+
+    # --- permission requests and questions ---
+    def on_permission(self, rid, r):
+        tool, tid, inp = r.get("tool_name"), r.get("tool_use_id"), r.get("input")
+        if not isinstance(inp, dict):
+            inp = {}
+        if tool == "AskUserQuestion" and isinstance(inp.get("questions"), list) and inp["questions"]:
+            return self.on_question(rid, inp)
+        if tid not in self.known:
+            self.known[tid] = describe(tool, inp)
+            self.step(tid, self.known[tid][0], "running")
+        key, scope = chatscope.by_tool(tool, inp, self.work_dir) or (None, None)
+        if key and key in self.chat_ok:
+            # A plain allow, once: no permission update goes back, so Claude's own settings stay as they were.
+            self.step(f"{tid}-chat", t("perm.chatStep", self.known[tid][0]), "done")
+            return self.reply(rid, {"behavior": "allow", "updatedInput": inp})
+        aid = str(rid)
+        self.asks[aid] = {"rid": rid, "tid": tid, "input": inp, "kind": "permission", "key": key}
+        out(type="state", state="needs_you", detail="permission")
+        out(type="ask", ask_id=aid, kind="permission", title=self.known[tid][0],
+            detail=detail_of(inp, tool), options=[], free_text=True, answerable=True, chat=scope)
+
+    def on_question(self, rid, inp):
+        self.asks[f"{rid}#0"] = {"rid": rid, "kind": "question", "input": inp, "i": 0, "answers": {}}
+        self.ask_question(f"{rid}#0")
+
+    def ask_question(self, aid):
+        a = self.asks[aid]
+        q = a["input"]["questions"][a["i"]]
+        opts = [o for o in q.get("options") or [] if isinstance(o, dict) and o.get("label")]
+        notes = "\n".join(f"{o['label']}: {o['description']}" for o in opts if o.get("description"))
+        out(type="state", state="needs_you", detail="question")
+        out(type="ask", ask_id=aid, kind="question", title=str(q.get("question") or q.get("header") or "Question"),
+            detail=notes, options=[{"id": str(i + 1), "label": str(o["label"])} for i, o in enumerate(opts)],
+            free_text=True, answerable=True)
+
+    def reply(self, rid, resp):
+        self.write({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
+
+    def answer(self, m):
+        aid = m.get("ask_id")
+        a = self.asks.pop(aid, None)
+        if a is None:
+            return
+        yes = m.get("choice") in ("allow", "allow_chat") and not m.get("cancelled")
+        if a["kind"] == "question":
+            return self.answer_question(aid, a, m)
+        if yes:
+            if m.get("choice") == "allow_chat" and a.get("key"):
+                self.chat_ok.add(a["key"])
+            # Once only: no permission update goes back, so nothing is remembered.
+            self.reply(a["rid"], {"behavior": "allow", "updatedInput": a["input"]})
+        else:
+            self.denied.add(a["tid"])
+            why = str(m.get("text") or "").strip()[:500]
+            self.reply(a["rid"], {"behavior": "deny", "message": why or "The user denied this."})
+            self.step(a["tid"], self.known.get(a["tid"], ("Action", ""))[0], "denied")
+        if not self.asks:
+            out(type="state", state="working", detail="")
+
+    def answer_question(self, aid, a, m):
+        qs = a["input"]["questions"]
+        q = qs[a["i"]]
+        if m.get("cancelled") or (m.get("choice") in (None, "") and not str(m.get("text") or "").strip()):
+            self.reply(a["rid"], {"behavior": "deny", "message": "The user declined to answer."})
+        else:
+            opts = [o for o in q.get("options") or [] if isinstance(o, dict) and o.get("label")]
+            ch = str(m.get("choice") or "")
+            label = opts[int(ch) - 1]["label"] if ch.isdigit() and 0 < int(ch) <= len(opts) else str(m.get("text") or "")[:500]
+            a["answers"][q.get("question")] = label
+            if a["i"] + 1 < len(qs):
+                a["i"] += 1
+                nid = f"{a['rid']}#{a['i']}"
+                self.asks[nid] = a
+                return self.ask_question(nid)
+            self.reply(a["rid"], {"behavior": "allow", "updatedInput": {**a["input"], "answers": a["answers"]}})
+        if not self.asks:
+            out(type="state", state="working", detail="")
+
+    def refuse_all(self, cancelled=True):
+        for aid in list(self.asks):
+            self.answer({"ask_id": aid, "choice": "deny", "cancelled": cancelled})
+
+    # --- messages from the service ---
+    async def send(self, m):
+        mid = m["id"]
+        if self.turn or self.held or not self.proc:
+            out(type="failed", id=mid, reason="Claude Code is busy", retry=True)
+            return
+        if self.own:
+            self.held = m               # sent as soon as Claude's own turn ends
+            out(type="accepted", id=mid)
+            return
+        self.begin(m)
+        out(type="accepted", id=mid)
+
+    def begin(self, m):
+        mid = m["id"]
+        self.turns += 1
+        self.turn = {"id": mid}
+        self.write({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt_text(m)}]}})
+        out(type="state", state="working", detail="")
+
+    def stop(self):
+        """Ends the turn, if there is one, and everything still running in the background."""
+        self.refuse_all()
+        if self.held:
+            m, self.held = self.held, None
+            out(type="failed", id=m["id"], reason="Stopped before it was sent", retry=False)
+        reqs = [{"subtype": "interrupt"}] if self.turn or self.own else []
+        for r in reqs + [{"subtype": "stop_task", "task_id": t} for t in sorted(self.bg)]:
+            self.seq += 1
+            self.write({"type": "control_request", "request_id": f"lp{self.seq}", "request": r})
+
+    async def hello(self, m):
+        self.work_dir = m.get("work_dir") or os.getcwd()
+        self.profile = m["profile"] if isinstance(m.get("profile"), str) and NAME_OK.fullmatch(m["profile"]) else None
+        ok = await self.spawn(m.get("resume") if isinstance(m.get("resume"), str) else None)
+        if not ok and m.get("resume") and not self.why.startswith("Your Claude"):
+            # An old conversation id may be gone; start fresh rather than fail.
+            await self.stop_proc()
+            ok = await self.spawn(None)
+        if not ok:
+            await self.stop_proc()
+            out(type="hello", proto=1, asks=False, reason=self.why, capabilities=[])
+            return
+        out(type="hello", proto=1, asks=True, model={"name": self.model_name, "local": False},
+            capabilities=["stream", "steps", "stop", "permissions", "questions"])
+        out(type="state", state="ready", detail="")
+
+    async def shutdown(self):
+        self.closing = True
+        self.refuse_all()
+        await self.stop_proc()
+
+
+def describe(tool, inp):
+    """(text while running, text when done) for a step row. Short on purpose; the ask holds the rest."""
+    inp = inp if isinstance(inp, dict) else {}
+    path = os.path.basename(str(inp.get("file_path") or inp.get("notebook_path") or ""))
+    first = cut(inp.get("command"), 60) if inp.get("command") else ""
+    word = {"Bash": "Run", "Write": "Write", "Edit": "Edit", "NotebookEdit": "Edit"}.get(tool, str(tool))
+    what = first or path or cut(inp.get("url"), 60)
+    run = f"{word} {what}".strip()
+    return run, f"{DONE.get(tool, word)} {what}".strip()
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    rd = asyncio.StreamReader(limit=4 << 20)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(rd), sys.stdin)
+    d = Claude()
+    tasks = set()
+    while True:
+        try:
+            line = await rd.readline()
+        except (ValueError, asyncio.LimitOverrunError):
+            continue
+        if not line:
+            break
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        k = m.get("type")
+        if k == "shutdown":
+            break
+        if k == "answer":
+            d.answer(m)
+        elif k == "stop":
+            d.stop()
+        elif k in ("hello", "send"):
+            t = asyncio.create_task(d.hello(m) if k == "hello" else d.send(m))
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+    await d.shutdown()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "probe":
+        print(json.dumps(probe()))
+    else:
+        asyncio.run(main())

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""A stand-in for `pi` that speaks just enough of its RPC mode. Behaviour is picked by words in the prompt."""
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+
+a = sys.argv[1:]
+if a[:1] == ["--version"]:
+    print("pi 9.9.9")
+    sys.exit(0)
+ext = [a[i + 1] for i, x in enumerate(a) if x in ("-e", "--extension")]
+arg = lambda f: a[a.index(f) + 1] if f in a else None
+sdir = arg("--session-dir") or os.getcwd()
+sess = arg("--session")
+if not sess:
+    os.makedirs(sdir, exist_ok=True)
+    sess = os.path.join(sdir, uuid.uuid4().hex + ".jsonl")
+    open(sess, "w").write("")
+earlier = len(open(sess).read().splitlines())
+open(os.environ.get("FAKE_PI_ARGV", os.devnull), "a").write(json.dumps(a) + "\n")
+lock = threading.Lock()
+replies, abort = {}, threading.Event()
+cv = threading.Condition()
+
+
+def out(**o):
+    with lock:
+        sys.stdout.write(json.dumps(o) + "\n")
+        sys.stdout.flush()
+
+
+gate_on = any(os.path.basename(e) == "pi-gate.ts" and os.path.exists(e) for e in ext) and not os.environ.get("FAKE_PI_NO_GATE_LINE")
+if gate_on:
+    out(type="extension_ui_request", id="n1", method="notify", message="agentcorner-gate:1", notifyType="info")
+
+
+def ask(tool, tid, text):
+    rid = uuid.uuid4().hex
+    out(type="extension_ui_request", id=rid, method="confirm", title=f"{tool}\t{tid}", message=text)
+    with cv:
+        while rid not in replies:
+            cv.wait(0.2)
+            if abort.is_set() and rid in replies:
+                break
+        return replies.pop(rid)
+
+
+def msg(text):
+    out(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}], "stopReason": "stop"})
+
+
+def turn(text):
+    t = text.lower()
+    out(type="agent_start")
+    abort.clear()
+    if "read" in t:
+        for i in range(3):
+            out(type="tool_execution_start", toolCallId=f"r{i}", toolName="read", args={"path": f"f{i}"})
+            out(type="tool_execution_end", toolCallId=f"r{i}", toolName="read", isError=False)
+        msg("Read them.")
+    elif "perm" in t:
+        n = 5000 if "huge" in t else 3000 if "wide" in t else 0
+        r = ask("write", "T1", ("echo " + "x" * n + " && END-OF-COMMAND") if n else "a.txt")
+        if r.get("confirmed") is True:
+            open("a.txt", "w").write("hello")
+            out(type="tool_execution_start", toolCallId="T1", toolName="write", args={"path": "a.txt"})
+            out(type="tool_execution_end", toolCallId="T1", toolName="write", isError=False)
+            msg("Done.")
+        else:
+            out(type="tool_execution_end", toolCallId="T1", toolName="write", isError=True)
+            msg("Not allowed, so I did nothing.")
+    elif "long" in t:
+        for i in range(400):
+            if abort.is_set():
+                break
+            out(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": f"{i} "})
+            time.sleep(0.05)
+        msg("Stopped." if abort.is_set() else "Counted.")
+    else:
+        msg(f"You said: {text} (earlier {earlier})")
+    open(sess, "a").write(json.dumps({"t": text}) + "\n")
+    out(type="agent_settled", aborted=abort.is_set())
+
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    k = m.get("type")
+    if k == "get_state":
+        out(type="response", id=m["id"], command="get_state", success=True, data={"sessionFile": sess, "model": {"id": arg("--model")}})
+    elif k == "prompt":
+        out(type="response", id=m["id"], command="prompt", success=True, data={"disposition": "started"})
+        threading.Thread(target=turn, args=(m["message"],), daemon=True).start()
+    elif k == "abort":
+        abort.set()
+    elif k == "extension_ui_response":
+        with cv:
+            replies[m["id"]] = m
+            cv.notify_all()
+time.sleep(0.2)

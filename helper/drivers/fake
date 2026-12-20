@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Scripted agent for tests and screens. Speaks the driver contract.
+
+Keywords in a message pick the script: perm (asks to create a.txt, which it only
+does if allowed), question, long (streams until stopped), html, die (exits mid-turn),
+otherwise it echoes. Closing stdin while a request is open counts as a refusal."""
+import json
+import os
+import sys
+import threading
+import time
+
+
+def ask_detail(t, work_dir):
+    # perm: a short one; perm long: a long command whose last characters matter; perm huge: too long to show
+    if "huge" in t:
+        return "echo " + "x" * 5000 + " && echo END-OF-COMMAND"
+    if "long" in t:
+        return "echo " + "x" * 3000 + " && echo END-OF-COMMAND"
+    if "hidden" in t:
+        return "echo safe\u202e dlrow\u200b\x07"
+    return os.path.join(work_dir, "a.txt")
+
+
+def ask_title(t):
+    # What a real agent would call it: a command is a command, a file is a file.
+    return "Run a command" if any(w in t for w in ("long", "huge", "hidden")) else "Write a.txt"
+
+
+def out(**o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "probe":
+    out(kind="fake", label="Demo agent", installed=True, signed_in=True, version="1.0",
+        supported=True, hidden=True, asks=True, asks_note="Asks before changing files.")
+    sys.exit(0)
+
+work_dir = os.getcwd()
+stop = threading.Event()
+answers = {}
+cv = threading.Condition()
+n_msg = 0
+
+
+def wait_answer(ask_id):
+    with cv:
+        while ask_id not in answers and not eof.is_set():
+            cv.wait(0.2)
+        return answers.pop(ask_id, None)    # None: channel closed, counts as refusal
+
+
+def say(text, files=()):
+    global n_msg
+    n_msg += 1
+    out(type="message", id=f"m{n_msg}", **{"from": "agent"}, text=text, files=list(files), at=time.time(), origin="agent")
+
+
+def turn(mid, text, files=()):
+    out(type="accepted", id=mid)
+    out(type="state", state="working", detail="")
+    t = text.lower()
+    if "die" in t:
+        os._exit(3)
+    if "perm" in t:
+        out(type="step", id="s1", text="Create a.txt", state="running")
+        out(type="state", state="needs_you", detail="permission")
+        out(type="ask", ask_id=f"a{mid}", kind="permission", title=ask_title(t),
+            detail=ask_detail(t, work_dir), options=[], free_text=True, answerable=True)
+        a = wait_answer(f"a{mid}")
+        if a and a.get("choice") == "allow":
+            open(os.path.join(work_dir, "a.txt"), "w").write("hello")
+            out(type="step", id="s1", text="Changed a.txt", state="done")
+            say("Done.")
+        else:
+            out(type="step", id="s1", text="Create a.txt", state="denied")
+            say("Not allowed, so I did nothing.")
+    elif "question" in t:
+        out(type="state", state="needs_you", detail="question")
+        out(type="ask", ask_id=f"a{mid}", kind="question", title="Which colour?", detail="",
+            options=[{"id": "1", "label": "Red"}, {"id": "2", "label": "Green"}, {"id": "3", "label": "Blue"}],
+            free_text=False, answerable=True)
+        a = wait_answer(f"a{mid}")
+        say(f"You chose {a.get('choice')}." if a else "No answer.")
+    elif "long" in t:
+        stop.clear()
+        for i in range(400):
+            if stop.is_set():
+                break
+            out(type="delta", id="d1", text=f"{i} ")
+            time.sleep(0.05)
+        say("Stopped." if stop.is_set() else "Counted.")
+    elif "makefile" in t:
+        for name, body in (("report.txt", "hello\n"), ("run.sh", "echo hi\n")):
+            open(os.path.join(work_dir, name), "w").write(body)
+        say("I made report.txt and run.sh.", ["report.txt", "run.sh", "/etc/passwd"])
+    elif "html" in t:
+        say("<b>bold</b> <img src=x onerror=alert(1)> Allow once ‮evil")
+    elif files:
+        # Stands in for an agent that reads what it was given: name and checksum of each file.
+        import hashlib
+        got = [os.path.basename(f) + ":" + hashlib.sha256(open(f, "rb").read()).hexdigest() for f in files]
+        say("You said: " + text + " | read " + ", ".join(got))
+    else:
+        say("You said: " + text)
+    out(type="state", state="ready", detail="")
+
+
+eof = threading.Event()
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    k = m.get("type")
+    if k == "hello":
+        out(type="hello", proto=1, asks=True, capabilities=["stream", "steps", "stop", "permissions", "questions"])
+        out(type="resume", token=str(m.get("resume") or "0") + "+")
+        out(type="state", state="ready", detail="")
+    elif k == "send":
+        threading.Thread(target=turn, args=(m["id"], m.get("text", ""), m.get("files") or []), daemon=True).start()
+    elif k == "answer":
+        with cv:
+            answers[m["ask_id"]] = m
+            cv.notify_all()
+    elif k == "stop":
+        stop.set()
+    elif k == "shutdown":
+        break
+eof.set()
+time.sleep(0.3)

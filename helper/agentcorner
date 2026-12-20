@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""agentcorner serve | connect | doctor"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+
+
+def connect(peer=False):
+    import json
+    import shutil
+    import socket
+    import subprocess
+    import threading
+    import time
+    from paths import socket_path
+    path = str(socket_path())
+
+    def dial():
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(path)
+        return s
+    try:
+        s = dial()
+    except OSError:
+        # For previews and `omarchy agent look plugin`: never start a service, so nothing can reach the real one.
+        if os.environ.get("AGENTCORNER_NO_START") == "1":
+            sys.exit("agentcorner: no service, and starting one is switched off")
+        me = os.path.realpath(__file__)
+        cmd = [sys.executable, me, "serve"]
+        # A transient user unit, so `systemctl --user stop agentcorner.service` works. Not used when
+        # AGENTCORNER_HOME is set (tests), because the unit would not inherit it. The unit is also how the
+        # service tells the panel from an agent it started, so without systemd-run nothing is started.
+        if "AGENTCORNER_HOME" not in os.environ:
+            if not shutil.which("systemd-run"):
+                sys.exit("agentcorner: systemd-run is needed to start the service")
+            cmd = ["systemd-run", "--user", "--unit=agentcorner", "--collect", "--quiet",
+                   "--setenv=PATH=" + os.environ.get("PATH", "")]
+            if os.environ.get("SSH_AUTH_SOCK"):     # so the service can use the user's ssh agent
+                cmd.append("--setenv=SSH_AUTH_SOCK=" + os.environ["SSH_AUTH_SOCK"])
+            cmd += [sys.executable, me, "serve"]
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(50):
+            time.sleep(0.1)
+            try:
+                s = dial()
+                break
+            except OSError:
+                pass
+        else:
+            sys.exit("agentcorner: the service did not start")
+
+    if peer:
+        # The service treats this connection as another computer's from the first line on. It must
+        # say so back: a service that doesn't know about peers would give full rights.
+        s.sendall(b'{"type":"mode","peer":true}\n')
+        f0 = s.makefile("rb")
+        try:
+            ok = json.loads(f0.readline(4096)) == {"type": "mode", "peer": True}
+        except ValueError:
+            ok = False
+        if not ok:
+            sys.exit("agentcorner: this service is too old for another computer to connect")
+
+    def up():
+        # Not sys.stdin: this thread may still be reading when we exit, and Python aborts if it holds that lock.
+        try:
+            while data := os.read(0, 65536):
+                s.sendall(data)
+        except OSError:
+            pass
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    threading.Thread(target=up, daemon=True).start()
+    f = f0 if peer else s.makefile("rb")
+    for line in f:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "serve":
+        import asyncio
+        import service
+        asyncio.run(service.serve())
+    elif cmd == "connect":
+        if len(sys.argv) > 2 and sys.argv[2] != "--peer":
+            sys.exit("usage: agentcorner connect [--peer]")
+        connect(peer=len(sys.argv) > 2)
+    elif cmd == "doctor":
+        import setup
+        print(setup.doctor_text(setup.check()))
+    else:
+        sys.exit("usage: agentcorner serve | connect | doctor")
+
+
+main()
